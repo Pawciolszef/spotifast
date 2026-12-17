@@ -197,36 +197,6 @@ pub(super) fn blend(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Col
     egui::Color32::from(egui::Rgba::from(from) * (1.0 - t) + egui::Rgba::from(to) * t)
 }
 
-/// `galley` drawn `scale` times as large, from the letters it already has
-/// in the font atlas.
-pub(super) fn scaled(
-    galley: std::sync::Arc<egui::Galley>,
-    scale: f32,
-) -> std::sync::Arc<egui::Galley> {
-    if scale == 1.0 {
-        return galley;
-    }
-    let mut shape = egui::epaint::TextShape::new(pos2(0.0, 0.0), galley, Color32::TRANSPARENT);
-    shape.transform(egui::emath::TSTransform::from_scaling(scale));
-    // That scales the rows and their letters, and leaves each glyph where
-    // and as large as it was laid out. The emoji plugin paints its pictures
-    // from the glyphs, so they go along.
-    for placed in &mut std::sync::Arc::make_mut(&mut shape.galley).rows {
-        for glyph in &mut std::sync::Arc::make_mut(&mut placed.row).glyphs {
-            glyph.pos *= scale;
-            glyph.advance_width *= scale;
-            glyph.line_height *= scale;
-            glyph.font_ascent *= scale;
-            glyph.font_height *= scale;
-            glyph.font_face_ascent *= scale;
-            glyph.font_face_height *= scale;
-            glyph.uv_rect.offset *= scale;
-            glyph.uv_rect.size *= scale;
-        }
-    }
-    shape.galley
-}
-
 /// Draws the panel sliding toward shown or hidden, as it is set to be.
 pub(super) fn side_panel_sliding(app: &mut App, ui: &mut egui::Ui) {
     let wanted = app.show_lyrics_panel;
@@ -341,10 +311,6 @@ fn draw_panel(app: &mut App, ui: &mut egui::Ui, wanted: bool) {
     }
 }
 
-/// How strongly the playing cover's colour washes the top and the bottom
-/// of the lyrics panel, in a dark and a light theme.
-const WASH_DARK: (f32, f32) = (0.42, 0.12);
-const WASH_LIGHT: (f32, f32) = (0.22, 0.06);
 /// How long the wash takes to turn to the next song's colour.
 const WASH_SECONDS: f32 = 0.9;
 /// How tall the fades at the top and bottom of the lines are.
@@ -371,34 +337,36 @@ impl Wash {
     }
 }
 
-/// Washes the panel in the playing cover's colour, strongest at the top,
-/// and turns it slowly to the next song's.
-pub(super) fn paint_panel_backdrop(app: &mut App, ui: &egui::Ui) {
-    let palette = app.palette;
+/// The colour the lyrics sit on, as in Spotify's own apps: deep and taken
+/// from the playing cover, turning slowly to the next song's.
+fn spotify_backdrop(app: &mut App, ctx: &egui::Context) -> Color32 {
     let art = app
         .now_playing()
         .and_then(|now| now.art_small.or(now.art_url));
-    let tint = app.tint_for(art.as_deref()).unwrap_or(palette.panel);
-    let ctx = ui.ctx();
+    let target = super::spotify_lyrics::backdrop_color(app.tint_for(art.as_deref()));
     let seconds = crate::motion::seconds(ctx, WASH_SECONDS);
-    let id = egui::Id::unique("lyrics-panel-tint");
+    let id = egui::Id::unique("spotify-lyrics-backdrop");
     let channel = |index: usize, value: u8| {
         ctx.animate_value_with_time(id.with(index), f32::from(value), seconds)
             .round()
             .clamp(0.0, 255.0) as u8
     };
-    let tint = Color32::from_rgb(
-        channel(0, tint.r()),
-        channel(1, tint.g()),
-        channel(2, tint.b()),
-    );
-    let (top, bottom) = if palette.dark { WASH_DARK } else { WASH_LIGHT };
-    // The frame's margin is outside the contents; the wash fills it too.
+    Color32::from_rgb(
+        channel(0, target.r()),
+        channel(1, target.g()),
+        channel(2, target.b()),
+    )
+}
+
+/// Fills the lyrics panel with the colour the lyrics sit on.
+pub(super) fn paint_panel_backdrop(app: &mut App, ui: &egui::Ui) {
+    let color = spotify_backdrop(app, ui.ctx());
+    // The frame's margin is outside the contents; the colour fills it too.
     let rect = ui.max_rect().expand(12.0);
     let wash = Wash {
         rect,
-        top: super::blend(palette.panel, tint, top),
-        bottom: super::blend(palette.panel, tint, bottom),
+        top: color,
+        bottom: color,
     };
     ui.painter()
         .add(widgets::vertical_gradient(rect, wash.top, wash.bottom));
@@ -498,7 +466,7 @@ pub(super) fn lyrics_card(app: &mut App, ui: &mut egui::Ui, fill: Color32) {
     };
     let lyrics = match &app.lyrics {
         Loadable::Loaded(Some(lyrics)) if !lyrics.instrumental => {
-            lyrics.clone().with_estimated_words()
+            lyrics.clone().without_fake_words()
         }
         Loadable::Loaded(Some(_)) => {
             return quiet_message(ui, gettext(app.locale, "Instrumental").into());
@@ -672,27 +640,24 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
             );
             return;
         }
-        Loadable::Loaded(Some(lyrics)) => lyrics.clone().with_estimated_words(),
+        Loadable::Loaded(Some(lyrics)) => lyrics.clone().without_fake_words(),
     };
     now.position_ms = lyrics_clock(ui, &now);
 
-    // White over the dark panel, the theme's text over a light one.
-    let style = super::spicy::Style {
+    let style = super::spotify_lyrics::Style {
         size: LINE_SIZE,
         gap: LINE_GAP,
-        color: palette.text,
-        glow: if palette.dark { 1.0 } else { 0.35 },
         anchor: SUNG_LINE_AT,
-        edge_fade: false,
+        margin: 4.0,
+        fade_into: None,
     };
     let view = ui.available_rect_before_wrap();
-    let shown = super::spicy::show(
+    let shown = super::spotify_lyrics::show(
         ui,
-        egui::Id::unique("spicy-lyrics-panel"),
+        egui::Id::unique("spotify-lyrics-panel"),
         &now.uri,
         &lyrics,
         now.position_ms,
-        now.duration_ms,
         app.lyrics_following,
         &style,
     );
@@ -972,10 +937,6 @@ fn fullscreen_content_width(viewport_width: f32) -> f32 {
     (viewport_width * 0.72).clamp(400.0, 960.0).min(available)
 }
 
-fn preferred_backdrop_art(small: Option<String>, large: Option<String>) -> Option<String> {
-    small.or(large)
-}
-
 /// How bright the brightest of the picture may stay behind the words, so a
 /// white preset reads like the dimmed art does.
 const BACKDROP_GLOW: f32 = 0.2;
@@ -1092,145 +1053,8 @@ fn background(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     if milkdrop_backdrop(app, ui, rect) {
         return;
     }
-    let art = app
-        .now_playing()
-        .and_then(|now| preferred_backdrop_art(now.art_small, now.art_url));
-    let painter = ui.painter().with_clip_rect(rect);
-    let image = app
-        .lyrics_backdrop
-        .texture(ui.ctx(), app.backend.art(), art.as_deref())
-        .map(|texture| (texture.id(), texture.resolution_vec2()));
-    // Art that fills its picture is one layer the size of the window, already
-    // as dark as it ends up. The art, a veil and a gradient were three, and
-    // every frame draws them all again, whatever small thing moved.
-    let (tint, veil) = backdrop_layers(image.map(|_| app.lyrics_backdrop.is_opaque()));
-    if let (Some((texture, size)), Some(tint)) = (image, tint) {
-        let uv = cover_uv(rect.size(), size);
-        let tint = tint.map(Color32::from_gray);
-        painter.add(shaded_image(texture, rect, uv, tint));
-        let playing = app.now_playing().is_some_and(|now| now.playing);
-        drifting_art(ui.ctx(), &painter, texture, rect, tint, playing);
-    }
-    if let Some(veil) = veil {
-        let [top, bottom] = veil.map(Color32::from_black_alpha);
-        painter.add(widgets::vertical_gradient(rect, top, bottom));
-    }
-}
-
-/// How the backdrop's two drifting copies of the art move: how fast each
-/// turns, in radians a second, how far it wanders, as a share of the view,
-/// and how strongly it shows.
-const DRIFT: [(f32, f32, f32); 2] = [(0.045, 0.12, 0.6), (-0.032, 0.16, 0.45)];
-/// How often the drifting backdrop is drawn while the song plays.
-const DRIFT_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
-
-/// The cover's light drifting slowly behind the words, as Spicy Lyrics'
-/// animated backdrop: two more copies of the blurred art, larger than the
-/// view so no corner shows, turning and wandering each its own way while
-/// the song plays and holding still while it is paused. Each copy is tinted
-/// as the art under it, so the backdrop stays as dark as before.
-fn drifting_art(
-    ctx: &egui::Context,
-    painter: &egui::Painter,
-    texture: egui::TextureId,
-    rect: Rect,
-    [top, bottom]: [Color32; 2],
-    playing: bool,
-) {
-    let id = egui::Id::unique("lyrics-backdrop-drift");
-    let mut phase = ctx.data(|data| data.get_temp::<f32>(id)).unwrap_or(0.0);
-    if playing && !crate::motion::reduced(ctx) {
-        phase += ctx.input(|input| input.stable_dt).clamp(0.0, 0.1);
-        ctx.data_mut(|data| data.insert_temp(id, phase));
-        ctx.request_repaint_after(DRIFT_FRAME);
-    }
-    let side = rect.size().length() * 1.2;
-    for (index, (turn, wander, strength)) in DRIFT.into_iter().enumerate() {
-        let offset = index as f32 * 2.1;
-        let center = rect.center()
-            + vec2(
-                (phase * 0.07 + offset).sin() * rect.width() * wander,
-                (phase * 0.05 + offset * 1.7).cos() * rect.height() * wander,
-            );
-        let rotation = egui::emath::Rot2::from_angle(phase * turn + offset);
-        let mut mesh = egui::Mesh::with_texture(texture);
-        let flip = index % 2 == 1;
-        for (corner, uv) in [
-            (vec2(-0.5, -0.5), pos2(0.0, 0.0)),
-            (vec2(0.5, -0.5), pos2(1.0, 0.0)),
-            (vec2(0.5, 0.5), pos2(1.0, 1.0)),
-            (vec2(-0.5, 0.5), pos2(0.0, 1.0)),
-        ] {
-            let pos = center + rotation * (corner * side);
-            let down = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
-            let color = blend(top, bottom, down).gamma_multiply(strength);
-            let uv = if flip { pos2(1.0 - uv.x, uv.y) } else { uv };
-            mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
-        }
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        painter.add(egui::Shape::mesh(mesh));
-    }
-}
-
-/// How much of its light the backdrop keeps at the top of the view and at
-/// the bottom. It darkens downwards, so the words and the player bar read
-/// over any cover.
-const BACKDROP_LIGHT: [f32; 2] = [135.0 / 255.0, 135.0 / 255.0 * 160.0 / 255.0];
-
-/// The tint of the blurred art before anything darkens it.
-const BACKDROP_ART: u8 = 180;
-
-/// What the backdrop paints, each as its shade at the top and at the bottom
-/// of the view: the tint of the blurred art, and black over the whole view.
-///
-/// `art` is whether the art fills its whole picture, `None` while there is
-/// no art. Art that does is tinted as dark as the black would make it and
-/// needs no black: one layer the size of the window instead of two. A cover
-/// with see-through parts shows the window through them, which only the
-/// black darkens, so it keeps its own tint and the black over it. Without
-/// art the black lies over the bare window.
-fn backdrop_layers(art: Option<bool>) -> (Option<[u8; 2]>, Option<[u8; 2]>) {
-    let black = BACKDROP_LIGHT.map(|light| (255.0 * (1.0 - light)).round() as u8);
-    match art {
-        Some(true) => {
-            let tint = |light: f32| (f32::from(BACKDROP_ART) * light).round() as u8;
-            (Some(BACKDROP_LIGHT.map(tint)), None)
-        }
-        Some(false) => (Some([BACKDROP_ART; 2]), Some(black)),
-        None => (None, Some(black)),
-    }
-}
-
-/// `texture` over `rect`, cut to `uv` and tinted from `top` down to `bottom`.
-fn shaded_image(
-    texture: egui::TextureId,
-    rect: Rect,
-    uv: Rect,
-    [top, bottom]: [Color32; 2],
-) -> egui::Shape {
-    let mut mesh = egui::Mesh::with_texture(texture);
-    for (pos, uv, color) in [
-        (rect.left_top(), uv.left_top(), top),
-        (rect.right_top(), uv.right_top(), top),
-        (rect.right_bottom(), uv.right_bottom(), bottom),
-        (rect.left_bottom(), uv.left_bottom(), bottom),
-    ] {
-        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
-    }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    egui::Shape::mesh(mesh)
-}
-
-fn cover_uv(view: egui::Vec2, image: egui::Vec2) -> Rect {
-    let ratio = (view.x / view.y.max(1.0)) / (image.x / image.y.max(1.0));
-    let size = if ratio > 1.0 {
-        vec2(1.0, 1.0 / ratio)
-    } else {
-        vec2(ratio, 1.0)
-    };
-    Rect::from_center_size(pos2(0.5, 0.5), size)
+    let color = spotify_backdrop(app, ui.ctx());
+    ui.painter().with_clip_rect(rect).rect_filled(rect, 0.0, color);
 }
 
 fn fullscreen_header(app: &mut App, ui: &mut egui::Ui) {
@@ -1376,7 +1200,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             );
             return;
         }
-        Loadable::Loaded(Some(lyrics)) => lyrics.clone().with_estimated_words(),
+        Loadable::Loaded(Some(lyrics)) => lyrics.clone().without_fake_words(),
     };
     now.position_ms = lyrics_clock(ui, &now);
 
@@ -1391,21 +1215,20 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         app.actions.push(Action::LyricsLineShown(active));
     }
     let size = (ui.available_width() * 0.046).clamp(28.0, 42.0);
-    let style = super::spicy::Style {
+    let backdrop = spotify_backdrop(app, ui.ctx());
+    let style = super::spotify_lyrics::Style {
         size,
         gap: FULLSCREEN_LINE_GAP,
-        color: Color32::WHITE,
-        glow: 1.0,
         anchor: SUNG_LINE_AT,
-        edge_fade: true,
+        margin: 0.0,
+        fade_into: Some(backdrop),
     };
-    let shown = super::spicy::show(
+    let shown = super::spotify_lyrics::show(
         ui,
-        egui::Id::unique("spicy-lyrics-fullscreen"),
+        egui::Id::unique("spotify-lyrics-fullscreen"),
         &now.uri,
         &lyrics,
         now.position_ms,
-        now.duration_ms,
         app.lyrics_following,
         &style,
     );
@@ -1422,146 +1245,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fullscreen_content_width, preferred_backdrop_art};
-
-    /// A lyric line laid out at `size` points.
-    fn line(ui: &egui::Ui, size: f32) -> std::sync::Arc<egui::Galley> {
-        line_of(ui, "Words of a song", size)
-    }
-
-    /// `text` as a lyric line laid out at `size` points.
-    fn line_of(ui: &egui::Ui, text: &str, size: f32) -> std::sync::Arc<egui::Galley> {
-        crate::bidi::layout(
-            ui.painter(),
-            text,
-            crate::theme::bold(size),
-            egui::Color32::WHITE,
-            f32::INFINITY,
-            usize::MAX,
-            None,
-        )
-    }
-
-    /// What the font atlas holds after a pass that draws `pass`.
-    fn atlas_after(ctx: &egui::Context, pass: impl Fn(&egui::Ui)) -> egui::ColorImage {
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| pass(ui));
-        output.textures_delta.clear();
-        ctx.fonts(|fonts| fonts.image())
-    }
-
-    /// A scaled line takes the room of its size and is made of the letters
-    /// already in the font atlas, where a line laid out at a size of its own
-    /// adds its letters to it.
-    #[test]
-    fn a_scaled_line_adds_no_letters_to_the_font_atlas() {
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        // Fonts set on a context take effect from its next pass.
-        ctx.run_ui(egui::RawInput::default(), |_| {})
-            .textures_delta
-            .clear();
-        let before = atlas_after(&ctx, |ui| {
-            let _galley = line(ui, 30.0);
-        });
-        let after = atlas_after(&ctx, |ui| {
-            let size = line(ui, 30.0).size();
-            for step in 1..=20 {
-                let scale = 1.0 + 0.15 * step as f32 / 20.0;
-                let grown = super::scaled(line(ui, 30.0), scale).size();
-                assert!((grown.x - size.x * scale).abs() < 0.01, "step {step}");
-                assert!((grown.y - size.y * scale).abs() < 0.01, "step {step}");
-            }
-        });
-        assert!(before == after, "a scaled line added letters");
-        let resized = atlas_after(&ctx, |ui| {
-            let _galley = line(ui, 31.5);
-        });
-        assert!(after != resized, "a size of its own adds its letters");
-    }
-
-    /// Whether every letter `galley` draws has its middle inside the span
-    /// its glyph says it takes.
-    fn letters_in_place(galley: &egui::Galley) -> bool {
-        galley.rows.iter().all(|placed| {
-            let row = &placed.row;
-            row.glyphs.iter().all(|glyph| {
-                if glyph.uv_rect.is_nothing() {
-                    return true;
-                }
-                let first = glyph.first_vertex as usize;
-                let quad = &row.visuals.mesh.vertices[first..first + 4];
-                let middle = quad.iter().map(|vertex| vertex.pos.x).sum::<f32>() / 4.0;
-                (glyph.pos.x..=glyph.max_x()).contains(&middle)
-            })
-        })
-    }
-
-    /// A scaled line's glyphs say where its letters now are. An emoji's
-    /// picture is painted from its glyph, so on a growing line it would
-    /// otherwise stay where the emoji was laid out, off its place by more
-    /// the further along the line it is.
-    #[test]
-    fn a_scaled_line_keeps_each_glyph_under_its_letter() {
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        // Fonts set on a context take effect from its next pass.
-        ctx.run_ui(egui::RawInput::default(), |_| {})
-            .textures_delta
-            .clear();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let text = "Words of a song that goes on \u{1F600} and on";
-            let laid_out = line_of(ui, text, 30.0);
-            assert!(letters_in_place(&laid_out), "as laid out");
-            for scale in [0.935, 1.05, 1.075] {
-                let scaled = super::scaled(laid_out.clone(), scale);
-                assert!(letters_in_place(&scaled), "scaled by {scale}");
-            }
-        });
-        output.textures_delta.clear();
-    }
-
-    /// The backdrop is one layer as dark as the three it was: the art at 180
-    /// of 255, under black at 120, under a gradient to black that reached 95
-    /// at the bottom. Without art the same black lies over the bare window.
-    #[test]
-    fn the_backdrop_is_one_layer_as_dark_as_the_three_it_was() {
-        let veiled = 1.0 - 120.0 / 255.0;
-        let shaded = veiled * (1.0 - 95.0 / 255.0);
-        let (tint, veil) = super::backdrop_layers(Some(true));
-        let art = |light: f32| (180.0 * light).round() as u8;
-        assert_eq!(tint, Some([art(veiled), art(shaded)]));
-        assert_eq!(tint, Some([95, 60]));
-        assert_eq!(veil, None, "art that fills its picture needs no black");
-        assert_eq!(super::backdrop_layers(None), (None, Some([120, 170])));
-    }
-
-    /// A cover with see-through parts shows the window through them, and
-    /// only black over the whole view darkens that. So it is the art at 180
-    /// under the two blacks as one, which leaves the art as dark as before.
-    #[test]
-    fn a_see_through_cover_keeps_the_black_over_it() {
-        let (tint, veil) = super::backdrop_layers(Some(false));
-        assert_eq!(tint, Some([180, 180]));
-        assert_eq!(veil, Some([120, 170]));
-        let under = |veil: u8| (180.0 * (1.0 - f32::from(veil) / 255.0)).round() as u8;
-        let (whole, _) = super::backdrop_layers(Some(true));
-        assert_eq!(whole, Some([under(120), under(170)]));
-    }
-
-    #[test]
-    fn fullscreen_backdrop_prefers_small_art_with_large_art_as_fallback() {
-        let small = "small".to_string();
-        let large = "large".to_string();
-        assert_eq!(
-            preferred_backdrop_art(Some(small.clone()), Some(large.clone())),
-            Some(small)
-        );
-        assert_eq!(
-            preferred_backdrop_art(None, Some(large.clone())),
-            Some(large)
-        );
-        assert_eq!(preferred_backdrop_art(None, None), None);
-    }
+    use super::fullscreen_content_width;
 
     #[test]
     fn fullscreen_content_width_never_inverts_a_narrow_viewport() {

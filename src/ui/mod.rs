@@ -24,7 +24,7 @@ pub mod show;
 pub mod sidebar;
 pub mod skin_cards;
 mod soloist;
-mod spicy;
+mod spotify_lyrics;
 pub mod topbar;
 mod update;
 pub mod widgets;

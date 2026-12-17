@@ -128,10 +128,6 @@ impl Word {
     }
 }
 
-/// How long a guessed word takes a letter at most, for lines timed only as
-/// a whole.
-const ESTIMATED_MS_PER_CHAR: u32 = 75;
-
 impl Line {
     fn plain(at_ms: Option<u32>, text: String) -> Self {
         Self {
@@ -183,54 +179,23 @@ impl Lyrics {
     }
 
     /// Whether any line is timed word by word.
-    /// These lyrics with a guess at word timing for every timed line that
-    /// has none, so a line timed only as a whole still fills from left to
-    /// right as it is sung instead of lighting up at once. Each word takes
-    /// a share of the line by its length, and the line fills over the time
-    /// until the next one, at most `ESTIMATED_MS_PER_CHAR` a letter.
-    pub fn with_estimated_words(mut self) -> Self {
-        if !self.synced {
-            return self;
-        }
-        let starts: Vec<Option<u32>> = self.lines.iter().map(|line| line.at_ms).collect();
-        for (index, line) in self.lines.iter_mut().enumerate() {
-            if !line.words.is_empty() || line.text.trim().is_empty() {
-                continue;
-            }
-            let Some(start) = line.at_ms else {
-                continue;
-            };
-            let next = starts[index + 1..]
+    /// These lyrics with word timing kept only when it is real. A source
+    /// that times each line as one span is timed by the line, whatever its
+    /// format says: shown word by word, each line would sweep across as if
+    /// sung that way. Such lyrics light up a line at a time instead. Real
+    /// word timing has lines of more than one timed word.
+    pub fn without_fake_words(mut self) -> Self {
+        let by_word = self.lines.iter().any(|line| {
+            line.words
                 .iter()
-                .flatten()
-                .copied()
-                .find(|&at| at > start);
-            let letters = line
-                .text
-                .chars()
-                .filter(|c| !c.is_whitespace())
+                .filter(|word| !word.text.trim().is_empty())
                 .count()
-                .max(1) as u32;
-            let by_letters = letters.saturating_mul(ESTIMATED_MS_PER_CHAR);
-            let span = match next {
-                Some(next) => by_letters.min((next - start).saturating_mul(9) / 10),
-                None => by_letters,
+                > 1
+        });
+        if !by_word {
+            for line in &mut self.lines {
+                line.words.clear();
             }
-            .max(1);
-            let mut words = Vec::new();
-            let mut done = 0u32;
-            for piece in line.text.split_inclusive(' ') {
-                let size = piece.chars().filter(|c| !c.is_whitespace()).count() as u32;
-                let from = start + span * done / letters;
-                done += size;
-                let to = start + span * done / letters;
-                words.push(Word {
-                    start_ms: from,
-                    end_ms: to.max(from + 1),
-                    text: piece.to_string(),
-                });
-            }
-            line.words = words;
         }
         self
     }
@@ -1450,42 +1415,57 @@ fn write_cache(path: &Path, found: &Option<Lyrics>) {
 mod tests {
 
     #[test]
-    fn a_line_timed_as_a_whole_gets_words_that_fill_across_it() {
+    fn lines_timed_as_one_span_each_light_up_by_the_line() {
+        let whole = |at: u32, text: &str| Line {
+            at_ms: Some(at),
+            text: text.into(),
+            words: vec![Word {
+                start_ms: at,
+                end_ms: at + 900,
+                text: text.into(),
+            }],
+            ..Line::default()
+        };
         let lyrics = Lyrics {
-            lines: vec![
-                Line::plain(Some(1_000), "ab cd".into()),
-                Line::plain(Some(1_400), "efgh".into()),
-                Line::plain(Some(9_000), String::new()),
-            ],
+            lines: vec![whole(0, "one two"), whole(1_000, "three four")],
             synced: true,
             ..Lyrics::default()
         }
-        .with_estimated_words();
-        let first = &lyrics.lines[0].words;
-        // Four letters take 300 ms, within the 360 the next line leaves,
-        // shared by length.
-        assert_eq!(first.len(), 2);
-        assert_eq!(first[0].text, "ab ");
-        assert_eq!((first[0].start_ms, first[0].end_ms), (1_000, 1_150));
-        assert_eq!((first[1].start_ms, first[1].end_ms), (1_150, 1_300));
-        let joined: String = first.iter().map(|word| word.text.as_str()).collect();
-        assert_eq!(joined, "ab cd");
-        assert_eq!(lyrics.lines[1].words[0].end_ms, 1_700);
-        assert!(lyrics.lines[2].words.is_empty());
+        .without_fake_words();
+        assert!(lyrics.lines.iter().all(|line| line.words.is_empty()));
+        assert_eq!(lyrics.lines[1].text, "three four");
     }
 
     #[test]
-    fn a_line_with_little_time_fills_before_the_next_one() {
+    fn real_word_timing_stays() {
+        let word = |start: u32, text: &str| Word {
+            start_ms: start,
+            end_ms: start + 200,
+            text: text.into(),
+        };
         let lyrics = Lyrics {
-            lines: vec![
-                Line::plain(Some(0), "abcdefghij".into()),
-                Line::plain(Some(500), "k".into()),
-            ],
+            lines: vec![Line {
+                at_ms: Some(0),
+                text: "one two".into(),
+                words: vec![word(0, "one "), word(200, "two")],
+                ..Line::default()
+            }],
             synced: true,
             ..Lyrics::default()
         }
-        .with_estimated_words();
-        assert_eq!(lyrics.lines[0].words[0].end_ms, 450);
+        .without_fake_words();
+        assert_eq!(lyrics.lines[0].words.len(), 2);
+    }
+
+    #[test]
+    fn lines_timed_by_the_line_get_no_guessed_words() {
+        let lyrics = Lyrics {
+            lines: vec![Line::plain(Some(1_000), "ab cd".into())],
+            synced: true,
+            ..Lyrics::default()
+        }
+        .without_fake_words();
+        assert!(lyrics.lines[0].words.is_empty());
     }
     use super::*;
 
