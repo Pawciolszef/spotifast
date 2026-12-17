@@ -13,6 +13,3 @@ docs/.bundle/
 /.cache/
 
 /dist/
-
-# Reference copy of the Spicy Lyrics source, not part of this app
-/LyricsCLAUDE/
