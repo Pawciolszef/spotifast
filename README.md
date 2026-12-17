@@ -92,11 +92,11 @@ cargo run --features demo -- --demo
 
 **Spotify Premium is required for playback**, just as it is upstream.
 
-> [!IMPORTANT]
-> The built-in updater still checks **upstream** Spotifast's releases. If you
-> accept an update, it will replace this fork with upstream and remove every
-> feature listed here. To keep the fork, turn off **Check for updates** in
-> Settings.
+> [!NOTE]
+> This fork doesn't update itself. The built-in updater would find upstream
+> Spotifast's releases and replace the fork with them, so it is switched off
+> and its settings are hidden. To update, pull this repository and build
+> again.
 
 ## Documentation
 
