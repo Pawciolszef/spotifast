@@ -7,7 +7,7 @@ use egui::{Align, Frame, Layout, Margin, Rect, UiBuilder};
 use crate::api::models::PlayableItem;
 use crate::app::App;
 use crate::i18n::{Locale, gettext};
-use crate::model::{Action, DragTrack, Loadable, QueueTab, RowContext};
+use crate::model::{Action, DragTrack, Loadable, Page, QueueTab, RowContext};
 use crate::theme::{self, Icon};
 
 use super::widgets::{self, TrackRow};
@@ -194,49 +194,62 @@ fn now_playing_contents(app: &mut App, ui: &mut egui::Ui) {
     let card = palette
         .text
         .gamma_multiply(if palette.dark { 0.07 } else { 0.05 });
-    let side = ui.available_width();
-    let (cover, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-    ui.painter().add(
-        egui::epaint::Shadow {
-            offset: [0, 10],
-            blur: 30,
-            spread: 0,
-            color: egui::Color32::from_black_alpha(if palette.dark { 110 } else { 50 }),
-        }
-        .as_shape(cover, 10.0),
-    );
-    widgets::playing_cover(
-        ui,
-        &palette,
-        app.backend.art(),
-        "queue-now-playing",
-        now.art_url.as_deref().or(now.art_small.as_deref()),
-        cover,
-        10.0,
-    );
+    let song = app.now_playing_item();
+    let mut responses = Vec::new();
+    responses.push(now_playing_cover(app, ui, &now));
     ui.add_space(14.0);
     let mut like = false;
+    // The name and the artists cannot push actions while the heart beside
+    // them reads the app, so what they open waits here.
+    let mut opened: Option<Action> = None;
+    let words_key = egui::Id::new(&now.uri).value();
     egui::Sides::new().shrink_left().show(
         ui,
         |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&now.title)
-                            .font(theme::bold(22.0))
-                            .color(palette.text),
-                    )
-                    .truncate(),
-                );
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&now.subtitle)
-                            .font(theme::regular(14.0))
-                            .color(palette.secondary),
-                    )
-                    .truncate(),
-                );
+            super::arriving(ui, "queue-now-playing-words", words_key, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let title = marquee_link(ui, &now.title, theme::bold(22.0), palette.text);
+                    if title.clicked() {
+                        opened = album_or_show(&now);
+                    }
+                    responses.push(title);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let font = theme::regular(14.0);
+                        if now.artists.is_empty() {
+                            let response =
+                                lifting_link(ui, &now.subtitle, font, palette.secondary, palette.text);
+                            if response.clicked()
+                                && let Some(id) = &now.show_id
+                            {
+                                opened = Some(Action::Open(Page::Show(id.clone())));
+                            }
+                            responses.push(response);
+                            return;
+                        }
+                        for (index, artist) in now.artists.iter().enumerate() {
+                            if index > 0 {
+                                theme::text(ui, ", ", font.clone(), palette.secondary);
+                            }
+                            if let Some(id) = &artist.id {
+                                let response = lifting_link(
+                                    ui,
+                                    &artist.name,
+                                    font.clone(),
+                                    palette.secondary,
+                                    palette.text,
+                                );
+                                if response.clicked() {
+                                    opened = Some(Action::Open(Page::Artist(id.clone())));
+                                }
+                                responses.push(response);
+                            } else {
+                                theme::text(ui, &artist.name, font.clone(), palette.secondary);
+                            }
+                        }
+                    });
+                });
             });
         },
         |ui| {
@@ -259,11 +272,42 @@ fn now_playing_contents(app: &mut App, ui: &mut egui::Ui) {
                     gettext(app.locale, "Save to Liked Songs"),
                 )
             };
-            like = theme::icon_button(ui, icon, 20.0, color, hover, &tip).clicked();
+            let heart = theme::icon_button(ui, icon, 20.0, color, hover, &tip);
+            like = heart.clicked();
+            heart_burst(ui, heart.rect.center(), like && !saved, palette.accent);
         },
     );
+    if let Some(action) = opened {
+        app.actions.push(action);
+    }
     if like {
         app.actions.push(Action::ToggleSaved(now.uri.clone()));
+    }
+    // The cover, the name and the artists carry the song: dragged onto a
+    // playlist they add it, and right-clicked they offer the song's menu,
+    // as in the player bar.
+    if let Some(item) = &song {
+        if responses
+            .iter()
+            .any(|response| response.drag_started_by(egui::PointerButton::Primary))
+        {
+            egui::DragAndDrop::set_payload(
+                ui.ctx(),
+                DragTrack {
+                    title: item.name().to_string(),
+                    image: app.item_image(item, 64),
+                    items: vec![item.clone()],
+                    from: None,
+                    source_playlist: None,
+                },
+            );
+        }
+        let context = app.editable_context_playlist();
+        for response in &responses {
+            fastframe_ui::Menu::new().show_context(response, |ui| {
+                widgets::item_menu(ui, app, item, context.as_ref(), None)
+            });
+        }
     }
     ui.add_space(16.0);
     if !now.is_episode {
@@ -273,6 +317,317 @@ fn now_playing_contents(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(12.0);
     }
     next_in_queue_card(app, ui, card);
+}
+
+/// Where the song's name leads: its album, or an episode's show.
+fn album_or_show(now: &crate::app::NowPlaying) -> Option<Action> {
+    if let Some(id) = &now.album_id {
+        Some(Action::Open(Page::Album(id.clone())))
+    } else {
+        now.show_id
+            .as_ref()
+            .map(|id| Action::Open(Page::Show(id.clone())))
+    }
+}
+
+/// How far the cover sits in from its place until the pointer lifts it.
+const COVER_REST_INSET: f32 = 4.0;
+
+/// The playing cover, large. Under the pointer it lifts, darkens and
+/// offers the previous song, play or pause, and the next; a click anywhere
+/// else on it opens the album.
+fn now_playing_cover(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    now: &crate::app::NowPlaying,
+) -> egui::Response {
+    let palette = app.palette;
+    let side = ui.available_width();
+    let (place, response) =
+        ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click_and_drag());
+    let pointer_in = ui.rect_contains_pointer(place);
+    let lift = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("lift"), pointer_in, 0.18);
+    let cover = place.shrink(COVER_REST_INSET * (1.0 - lift));
+    let rest_shadow = if palette.dark { 110.0 } else { 50.0 };
+    ui.painter().add(
+        egui::epaint::Shadow {
+            offset: [0, (10.0 + 6.0 * lift) as i8],
+            blur: (30.0 + 14.0 * lift) as u8,
+            spread: 0,
+            color: egui::Color32::from_black_alpha((rest_shadow + 40.0 * lift) as u8),
+        }
+        .as_shape(cover, 10.0),
+    );
+    widgets::playing_cover(
+        ui,
+        &palette,
+        app.backend.art(),
+        "queue-now-playing",
+        now.art_url.as_deref().or(now.art_small.as_deref()),
+        cover,
+        10.0,
+    );
+    if lift > 0.01 {
+        ui.painter().rect_filled(
+            cover,
+            10.0,
+            egui::Color32::from_black_alpha((70.0 * lift) as u8),
+        );
+    }
+    if now.can_control && lift > 0.01 {
+        let center = cover.center();
+        let gap = (cover.width() * 0.24).clamp(52.0, 90.0);
+        let id = response.id;
+        if cover_button(
+            ui,
+            id.with("previous"),
+            center - egui::vec2(gap, 0.0),
+            20.0,
+            Icon::SkipBackFilled,
+            false,
+            lift,
+            &gettext(app.locale, "Previous"),
+        ) {
+            app.actions.push(Action::Previous);
+        }
+        let (icon, tip) = if now.playing {
+            (Icon::PauseFilled, gettext(app.locale, "Pause"))
+        } else {
+            (Icon::PlayFilled, gettext(app.locale, "Play"))
+        };
+        if cover_button(ui, id.with("toggle"), center, 30.0, icon, true, lift, &tip) {
+            app.actions.push(Action::TogglePlay);
+        }
+        if cover_button(
+            ui,
+            id.with("next"),
+            center + egui::vec2(gap, 0.0),
+            20.0,
+            Icon::SkipForwardFilled,
+            false,
+            lift,
+            &gettext(app.locale, "Next"),
+        ) {
+            app.actions.push(Action::Next);
+        }
+    }
+    let opens = album_or_show(now);
+    let response = if opens.is_some() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    if response.clicked()
+        && let Some(action) = opens
+    {
+        app.actions.push(action);
+    }
+    response
+}
+
+/// A round button over the cover, shown as far as the cover is lifted:
+/// white with a dark glyph for play or pause, dark glass for the skips.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "where the button sits, what it shows and how far it is shown"
+)]
+fn cover_button(
+    ui: &egui::Ui,
+    id: egui::Id,
+    center: egui::Pos2,
+    radius: f32,
+    icon: Icon,
+    main: bool,
+    lift: f32,
+    tip: &str,
+) -> bool {
+    let rect = Rect::from_center_size(center, egui::Vec2::splat(radius * 2.0));
+    let response = ui
+        .interact(rect, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hover"), response.hovered(), 0.12);
+    let pressed = if response.is_pointer_button_down_on() {
+        0.92
+    } else {
+        1.0
+    };
+    let shown = radius * (0.8 + 0.2 * lift) * (1.0 + 0.08 * hover) * pressed;
+    let (disc, glyph) = if main {
+        (egui::Color32::WHITE, egui::Color32::BLACK)
+    } else {
+        (
+            egui::Color32::from_black_alpha((120.0 + 60.0 * hover) as u8),
+            egui::Color32::WHITE,
+        )
+    };
+    ui.painter()
+        .circle_filled(center, shown, disc.gamma_multiply(lift));
+    theme::paint_icon(
+        ui,
+        icon,
+        Rect::from_center_size(center, egui::Vec2::splat(shown * 2.0)),
+        shown * 0.9,
+        glyph.gamma_multiply(lift),
+    );
+    response.clicked()
+}
+
+/// How fast a name too long for the panel rolls by under the pointer, in
+/// points a second, the room between its end and its next start, and how
+/// long it waits before it starts to roll.
+const MARQUEE_SPEED: f32 = 36.0;
+const MARQUEE_GAP: f32 = 48.0;
+const MARQUEE_PAUSE: f64 = 0.7;
+
+/// A one-line link that, when too long for its room, ends in an ellipsis
+/// and rolls by under the pointer, the way Spotify shows a long title.
+fn marquee_link(
+    ui: &mut egui::Ui,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+) -> egui::Response {
+    if crate::bidi::is_rtl(text) {
+        return theme::link(ui, text, font, color).interact(egui::Sense::click_and_drag());
+    }
+    let room = ui.available_width();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), color);
+    let long = galley.size().x > room;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(galley.size().x.min(room), galley.size().y),
+        egui::Sense::click_and_drag(),
+    );
+    let id = response.id.with("marquee");
+    let now = ui.input(|input| input.time);
+    let rolling = long && response.hovered() && !crate::motion::instant(ui.ctx());
+    let since = ui.ctx().data_mut(|data| {
+        if !rolling {
+            data.remove::<f64>(id);
+            return None;
+        }
+        let start = data.get_temp::<f64>(id).unwrap_or(now);
+        data.insert_temp(id, start);
+        Some(start)
+    });
+    let painter = ui.painter_at(rect);
+    if let Some(start) = since {
+        let elapsed = (now - start - MARQUEE_PAUSE).max(0.0) as f32;
+        let cycle = galley.size().x + MARQUEE_GAP;
+        let offset = (elapsed * MARQUEE_SPEED) % cycle;
+        painter.galley(
+            rect.min - egui::vec2(offset, 0.0),
+            galley.clone(),
+            color,
+        );
+        painter.galley(rect.min + egui::vec2(cycle - offset, 0.0), galley, color);
+        ui.ctx().request_repaint();
+    } else if long {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+        painter.galley(rect.min, ui.painter().layout_job(job), color);
+    } else {
+        painter.galley(rect.min, galley, color);
+    }
+    if response.hovered() {
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom() - 1.0,
+            egui::Stroke::new(1.0, color),
+        );
+    }
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, enabled, text));
+    theme::focus_ring(ui, &response);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A link whose colour brightens smoothly under the pointer, for the
+/// artists under the name.
+fn lifting_link(
+    ui: &mut egui::Ui,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    hover: egui::Color32,
+) -> egui::Response {
+    if crate::bidi::is_rtl(text) {
+        return theme::link(ui, text, font, color).interact(egui::Sense::click_and_drag());
+    }
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::click_and_drag());
+    let lift = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("lift"), response.hovered(), 0.12);
+    let shown = mix(color, hover, lift);
+    ui.painter().galley(rect.min, galley, shown);
+    if response.hovered() {
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom() - 1.0,
+            egui::Stroke::new(1.0, shown),
+        );
+    }
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, enabled, text));
+    theme::focus_ring(ui, &response);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// `a` turned `t` of the way toward `b`.
+fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let (a, b) = (a.to_array(), b.to_array());
+    let channel = |i: usize| egui::lerp(f32::from(a[i])..=f32::from(b[i]), t).round() as u8;
+    egui::Color32::from_rgba_premultiplied(channel(0), channel(1), channel(2), channel(3))
+}
+
+/// How long the ring around a newly liked heart takes to spread and fade.
+const BURST_SECONDS: f64 = 0.5;
+
+/// A ring and a few sparks spreading from the heart when a song is liked.
+fn heart_burst(ui: &egui::Ui, center: egui::Pos2, liked_now: bool, color: egui::Color32) {
+    let ctx = ui.ctx();
+    if crate::motion::instant(ctx) {
+        return;
+    }
+    let id = egui::Id::new("queue-heart-burst");
+    let now = ui.input(|input| input.time);
+    if liked_now {
+        ctx.data_mut(|data| data.insert_temp(id, now));
+    }
+    let Some(start) = ctx.data(|data| data.get_temp::<f64>(id)) else {
+        return;
+    };
+    let t = ((now - start) / BURST_SECONDS) as f32;
+    if !(0.0..1.0).contains(&t) {
+        return;
+    }
+    let spread = egui::emath::easing::cubic_out(t);
+    let fade = 1.0 - t;
+    let painter = ui.painter();
+    painter.circle_stroke(
+        center,
+        10.0 + 14.0 * spread,
+        egui::Stroke::new(0.5 + 2.0 * fade, color.gamma_multiply(fade)),
+    );
+    for spark in 0..6 {
+        let angle = spark as f32 * std::f32::consts::TAU / 6.0 + 0.3;
+        let reach = 12.0 + 18.0 * spread;
+        painter.circle_filled(
+            center + egui::vec2(angle.cos(), angle.sin()) * reach,
+            2.2 * fade,
+            color.gamma_multiply(fade),
+        );
+    }
+    ctx.request_repaint();
 }
 
 /// How often the connected stats.fm profile played the song, or the way
