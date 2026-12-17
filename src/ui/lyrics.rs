@@ -17,105 +17,6 @@ const FULLSCREEN_LINE_GAP: f32 = 27.0;
 /// the top: high up, so the lines to come fill most of the view.
 const SUNG_LINE_AT: f32 = 0.2;
 
-/// How long a line takes to light up or fade, eased in and out.
-const LIGHT_UP_SECONDS: f32 = 0.45;
-/// How lit the words still to come in the sung line are, as a share of a
-/// sung word: enough to read as the line being sung, little enough that
-/// each word filling shows.
-const UNSUNG_SHARE: f32 = 0.35;
-/// Background vocals beside the lead's, as a share of the line's size.
-const BACKGROUND_SIZE: f32 = 0.72;
-/// How many letters the soft edge of a filling word spans.
-const FILL_EDGE: f32 = 1.6;
-/// How far a line has lit up, eased so it starts and settles gently.
-fn line_lit(ui: &egui::Ui, id: egui::Id, active: bool) -> f32 {
-    ui.ctx().animate_bool_with_time_and_easing(
-        id,
-        active,
-        crate::motion::seconds(ui.ctx(), LIGHT_UP_SECONDS),
-        egui::emath::easing::quadratic_in_out,
-    )
-}
-
-/// Whether `line` is drawn from its words: it is being sung, or fading, or
-/// has background vocals to set apart, its words are timed, and its text
-/// runs left to right. Right-to-left text goes through `crate::bidi`, which
-/// reorders runs of one colour, so it lights up as a whole line. Every other
-/// line is one colour and is drawn whole, as before.
-fn drawn_by_word(line: &crate::lyrics::Line, lit: f32) -> bool {
-    ((lit > 0.0 && !line.words.is_empty()) || !line.background.is_empty())
-        && !fastframe_ui::bidi::has_rtl(&line.text)
-        && !line
-            .background
-            .iter()
-            .any(|word| fastframe_ui::bidi::has_rtl(&word.text))
-}
-
-/// `line` laid out word by word, with the background vocals smaller on a
-/// row of their own. `lit` is how far the line has lit up. Each word fills
-/// over the time it is sung, letter by letter with a soft edge where its
-/// script allows, as a whole otherwise, so the colour follows the singer.
-#[allow(clippy::too_many_arguments)]
-fn word_galley(
-    ui: &egui::Ui,
-    line: &crate::lyrics::Line,
-    position_ms: u32,
-    font: egui::FontId,
-    quiet: Color32,
-    sung: Color32,
-    lit: f32,
-    wrap: f32,
-) -> std::sync::Arc<egui::Galley> {
-    use egui::text::{LayoutJob, TextFormat};
-    let small = egui::FontId::new(font.size * BACKGROUND_SIZE, font.family.clone());
-    let lit_line = blend(quiet, sung, lit);
-    let waiting = blend(quiet, sung, lit * UNSUNG_SHARE);
-    // A line fading out has every word sung: one colour, as before.
-    let color = |filled: f32| blend(waiting, lit_line, filled.max(1.0 - lit));
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = wrap;
-    job.wrap.break_anywhere = false;
-    let add = |job: &mut LayoutJob, word: &crate::lyrics::Word, font: &egui::FontId| {
-        let progress = if lit > 0.0 {
-            word.progress(position_ms)
-        } else {
-            1.0
-        };
-        if progress <= 0.0 || progress >= 1.0 || !word.fills_by_letter() {
-            job.append(
-                &word.text,
-                0.0,
-                TextFormat::simple(font.clone(), color(progress)),
-            );
-            return;
-        }
-        let letters = word.text.trim_end().chars().count() as f32;
-        let front = progress * (letters + FILL_EDGE);
-        for (index, (at, letter)) in word.text.char_indices().enumerate() {
-            let filled = ((front - index as f32) / FILL_EDGE).clamp(0.0, 1.0);
-            let end = at + letter.len_utf8();
-            job.append(
-                &word.text[at..end],
-                0.0,
-                TextFormat::simple(font.clone(), color(filled)),
-            );
-        }
-    };
-    if line.words.is_empty() {
-        job.append(&line.text, 0.0, TextFormat::simple(font.clone(), lit_line));
-    }
-    for word in &line.words {
-        add(&mut job, word, &font);
-    }
-    if !line.background.is_empty() {
-        job.append("\n", 0.0, TextFormat::simple(small.clone(), lit_line));
-        for word in &line.background {
-            add(&mut job, word, &small);
-        }
-    }
-    ui.painter().layout_job(job)
-}
-
 /// Asks for the next frame the lyrics need while the song plays: every
 /// frame while a word is being sung, so it fills smoothly, otherwise when
 /// the next line or word starts.
@@ -402,11 +303,13 @@ const CARD_LINE_SIZE: f32 = 19.0;
 const CARD_LINE_GAP: f32 = 9.0;
 const CARD_BODY: f32 = 150.0;
 
-/// The lyrics card of the queue panel's Now playing view: the line being
-/// sung at the top and the ones to come under it, gliding on as the song
-/// goes. A click opens the lyrics panel; its button fills the window.
-pub(super) fn lyrics_card(app: &mut App, ui: &mut egui::Ui, fill: Color32) {
-    let palette = app.palette;
+/// The lyrics card of the queue panel's Now playing view, as Spotify's own:
+/// set on the cover's colour, the sung line at the top in white, the lines
+/// to come darker under it, each lighting up as a whole when its turn
+/// comes, through the same renderer as the lyrics panel. A click opens the
+/// lyrics panel; its button fills the window.
+pub(super) fn lyrics_card(app: &mut App, ui: &mut egui::Ui) {
+    let backdrop = spotify_backdrop(app, ui.ctx());
     let width = ui.available_width();
     let header = 46.0;
     let (rect, response) =
@@ -416,14 +319,14 @@ pub(super) fn lyrics_card(app: &mut App, ui: &mut egui::Ui, fill: Color32) {
         response.hovered(),
         crate::motion::seconds(ui.ctx(), 0.15),
     );
-    let fill = blend(fill, palette.text.gamma_multiply(0.1), hover * 0.5);
+    let fill = blend(backdrop, Color32::WHITE, hover * 0.06);
     ui.painter().rect_filled(rect, 12.0, fill);
     ui.painter().text(
         rect.left_top() + vec2(16.0, 15.0),
         egui::Align2::LEFT_TOP,
         gettext(app.locale, "Lyrics"),
         theme::bold(15.0),
-        palette.text,
+        Color32::WHITE,
     );
     let button = Rect::from_min_size(rect.right_top() + vec2(-44.0, 8.0), vec2(32.0, 32.0));
     let mut button_ui = ui.new_child(
@@ -435,8 +338,8 @@ pub(super) fn lyrics_card(app: &mut App, ui: &mut egui::Ui, fill: Color32) {
         &mut button_ui,
         Icon::Expand,
         16.0,
-        palette.secondary,
-        palette.text,
+        Color32::WHITE.gamma_multiply(0.7),
+        Color32::WHITE,
         &gettext(app.locale, "Fill the window with lyrics"),
     )
     .clicked()
@@ -458,7 +361,7 @@ pub(super) fn lyrics_card(app: &mut App, ui: &mut egui::Ui, fill: Color32) {
             egui::Align2::LEFT_TOP,
             text,
             theme::bold(CARD_LINE_SIZE),
-            palette.text.gamma_multiply(0.5),
+            Color32::WHITE.gamma_multiply(0.6),
         );
     };
     let Some(mut now) = app.now_playing() else {
@@ -482,75 +385,24 @@ pub(super) fn lyrics_card(app: &mut App, ui: &mut egui::Ui, fill: Color32) {
         }
     };
     now.position_ms = lyrics_clock(ui, &now);
-    let active = lyrics
-        .active_line(now.position_ms)
-        .filter(|_| lyrics.synced);
-    let sung = palette.text;
-    let quiet = palette.text.gamma_multiply(0.48);
-    let font = theme::bold(CARD_LINE_SIZE);
-    let painter = ui.painter().with_clip_rect(body);
-    let mut y = 0.0;
-    let mut placed = Vec::with_capacity(lyrics.lines.len());
-    for (index, line) in lyrics.lines.iter().enumerate() {
-        let lit = if lyrics.synced {
-            line_lit(
-                ui,
-                egui::Id::unique("lyric-line").with(("card", &now.uri, index)),
-                active == Some(index),
-            )
-        } else {
-            1.0
-        };
-        let text = if line.text.is_empty() && lyrics.synced {
-            "\u{266a}"
-        } else {
-            line.text.as_str()
-        };
-        let galley = if lyrics.synced && drawn_by_word(line, lit) {
-            word_galley(
-                ui,
-                line,
-                now.position_ms,
-                font.clone(),
-                quiet,
-                sung,
-                lit,
-                body.width(),
-            )
-        } else {
-            let color = if lyrics.synced {
-                blend(quiet, sung, lit)
-            } else {
-                sung
-            };
-            crate::bidi::layout(
-                ui.painter(),
-                text,
-                font.clone(),
-                color,
-                body.width(),
-                usize::MAX,
-                None,
-            )
-        };
-        let height = galley.size().y;
-        placed.push((y, galley));
-        y += height + CARD_LINE_GAP;
-    }
-    // The sung line sits at the top; the view glides there.
-    let target = active.map_or(0.0, |index| placed[index].0);
-    let offset = ui.ctx().animate_value_with_time(
-        egui::Id::unique("lyrics-card-offset").with(&now.uri),
-        target,
-        crate::motion::seconds(ui.ctx(), 0.4),
+    let style = super::spotify_lyrics::Style {
+        size: CARD_LINE_SIZE,
+        gap: CARD_LINE_GAP,
+        anchor: 0.0,
+        margin: 0.0,
+        fade_into: None,
+        interactive: false,
+    };
+    let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body));
+    super::spotify_lyrics::show(
+        &mut body_ui,
+        egui::Id::unique("spotify-lyrics-card"),
+        &now.uri,
+        &lyrics,
+        now.position_ms,
+        true,
+        &style,
     );
-    for (top, galley) in placed {
-        let at = body.top() + top - offset;
-        if at > body.bottom() || at + galley.size().y < body.top() {
-            continue;
-        }
-        painter.galley(pos2(body.left(), at), galley, sung);
-    }
     // The lines to come fade into the card at its foot.
     let foot = Rect::from_min_max(
         pos2(rect.left(), body.bottom() - 36.0),
@@ -650,6 +502,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
         anchor: SUNG_LINE_AT,
         margin: 4.0,
         fade_into: None,
+        interactive: true,
     };
     let view = ui.available_rect_before_wrap();
     let shown = super::spotify_lyrics::show(
@@ -1222,6 +1075,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         anchor: SUNG_LINE_AT,
         margin: 0.0,
         fade_into: Some(backdrop),
+        interactive: true,
     };
     let shown = super::spotify_lyrics::show(
         ui,

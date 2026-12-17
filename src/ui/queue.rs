@@ -311,7 +311,7 @@ fn now_playing_contents(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.add_space(16.0);
     if !now.is_episode {
-        super::lyrics::lyrics_card(app, ui, card);
+        super::lyrics::lyrics_card(app, ui);
         ui.add_space(12.0);
         statsfm_card(app, ui, card, &now);
         ui.add_space(12.0);

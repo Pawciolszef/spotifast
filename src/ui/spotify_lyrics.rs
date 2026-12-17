@@ -26,6 +26,10 @@ pub(super) struct Style {
     /// The colour behind the lines, when the view should fade them into it
     /// at its top and bottom edges.
     pub fade_into: Option<Color32>,
+    /// Whether the reader can scroll the lines and click one to play from
+    /// it. A preview, such as the Now playing card, only follows the song
+    /// and leaves clicks and the wheel to what it sits in.
+    pub interactive: bool,
 }
 
 /// What the reader did and what the view shows.
@@ -157,7 +161,14 @@ pub(super) fn show(
 ) -> Shown {
     let ctx = ui.ctx().clone();
     let view = ui.available_rect_before_wrap();
-    let area = ui.allocate_rect(view, Sense::drag());
+    let area = ui.allocate_rect(
+        view,
+        if style.interactive {
+            Sense::drag()
+        } else {
+            Sense::hover()
+        },
+    );
     let painter = ui.painter().with_clip_rect(view);
     let wrap = (view.width() - style.margin * 2.0).max(40.0);
     let mut state = ctx
@@ -192,7 +203,7 @@ pub(super) fn show(
     let highest = (state.total - lead_room).max(lowest);
 
     // The reader's own scrolling wins over following.
-    let hovered = ui.rect_contains_pointer(view);
+    let hovered = style.interactive && ui.rect_contains_pointer(view);
     let wheel = if hovered {
         ui.input(|input| input.smooth_scroll_delta.y)
     } else {
@@ -231,12 +242,16 @@ pub(super) fn show(
             continue;
         }
         let rect = Rect::from_min_size(pos2(left, top), vec2(wrap, laid.height));
-        let response = ui.interact(rect, id.with(("line", index)), Sense::click());
         let timed = lyrics.synced && line.at_ms.is_some();
-        if timed && response.clicked() {
-            shown.seek = line.at_ms;
-        }
-        if timed && response.hovered() {
+        // A preview senses nothing, so a click reaches what it sits in.
+        let pointed = style.interactive && {
+            let response = ui.interact(rect, id.with(("line", index)), Sense::click());
+            if timed && response.clicked() {
+                shown.seek = line.at_ms;
+            }
+            response.hovered()
+        };
+        if timed && pointed {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         // How lit the line is: 2 while sung, 1 once passed, 0 while to come.
@@ -256,7 +271,7 @@ pub(super) fn show(
         } else {
             lerp(COMING, PASSED, lit)
         };
-        if timed && response.hovered() && Some(index) != active {
+        if timed && pointed && Some(index) != active {
             color = HOVERED;
         }
         let words_timed = Some(index) == active && !line.words.is_empty() && !laid.rtl;
