@@ -316,7 +316,9 @@ pub struct Settings {
     #[serde(skip_serializing_if = "fastframe_theme::Pair::is_default")]
     pub theme_pair: crate::theme::ThemePair,
     pub home: HomeSettings,
-    /// Tint the interface with the colour of the playing album's art.
+    /// Tint the interface with the colour of the playing album's art: the
+    /// headers of pages with their own art, and the whole window's
+    /// backgrounds with the playing song's (see `theme::ArtWash`).
     pub accent_from_art: bool,
     /// A spectrum or waveform of the playing song behind the player bar.
     pub player_bar_vis: PlayerBarVis,

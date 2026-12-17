@@ -542,6 +542,13 @@ pub struct App {
     #[cfg(any(test, feature = "demo"))]
     pub demo_windows_controls: bool,
     applied_dark: Option<bool>,
+    /// The chosen theme's palette, before the playing album's colour washes
+    /// over it into [`App::palette`]. A theme change is a change here; a new
+    /// song only moves [`App::art_wash`].
+    theme_base: Palette,
+    /// The playing album's colour over the whole interface, eased from song
+    /// to song, while "Colour from album art" is on.
+    art_wash: theme::ArtWash,
     /// Reveals new colours from the middle of the window outwards.
     theme_transition: fastframe_theme::Transition,
     /// Whether colour changes are revealed. Tests that check which palette
@@ -1387,6 +1394,8 @@ impl App {
             #[cfg(any(test, feature = "demo"))]
             demo_windows_controls: false,
             applied_dark: None,
+            theme_base: palette,
+            art_wash: theme::ArtWash::default(),
             theme_transition: fastframe_theme::Transition::default(),
             reveal_theme_changes: true,
             auth: AuthStatus::Starting,
@@ -6125,7 +6134,7 @@ impl App {
                 Palette::light()
             }
         });
-        if self.applied_dark != Some(dark) || self.palette != palette {
+        if self.applied_dark != Some(dark) || self.theme_base != palette {
             // The first colours need no reveal, and the mini player's window
             // is drawn by its skin.
             if self.reveal_theme_changes
@@ -6138,7 +6147,8 @@ impl App {
                     return;
                 }
             }
-            self.palette = palette;
+            self.theme_base = palette;
+            self.palette = self.art_wash.over(&palette);
             theme::apply(ctx, &self.palette);
             crate::motion::apply(ctx, self.motion.reduced());
             self.applied_dark = Some(dark);
@@ -6147,6 +6157,37 @@ impl App {
             self.accent_missing.clear();
             self.accent_failed.clear();
         }
+        self.apply_art_wash(ctx);
+    }
+
+    /// Washes the theme with the playing album's colour, easing toward the
+    /// new song's colour, and out again when nothing with art plays or the
+    /// setting is off. The theme itself stays as chosen in
+    /// [`App::theme_base`]; only [`App::palette`], what is drawn, changes.
+    fn apply_art_wash(&mut self, ctx: &egui::Context) {
+        let target = self.art_wash_target();
+        let dt = ctx.input(|input| input.stable_dt).min(0.1);
+        let instant = self.motion.reduced() || cfg!(test);
+        if self.art_wash.step(target, dt, instant) {
+            ctx.request_repaint();
+        }
+        let palette = self.art_wash.over(&self.theme_base);
+        if palette != self.palette {
+            self.palette = palette;
+            theme::apply(ctx, &self.palette);
+        }
+    }
+
+    /// The colour of the playing album's art, asked for when not yet known,
+    /// while "Colour from album art" is on. The mini player draws its own
+    /// skin and takes none.
+    fn art_wash_target(&mut self) -> Option<Color32> {
+        if !self.settings.accent_from_art || self.settings.winamp_window {
+            return None;
+        }
+        let now = self.now_playing()?;
+        let url = now.art_small.or(now.art_url)?;
+        self.tint_for(Some(&url))
     }
 
     fn handle_tray(&mut self) {

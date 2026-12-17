@@ -127,6 +127,209 @@ impl Palette {
     }
 }
 
+impl Palette {
+    /// This palette coloured by the playing album's art, as Spotify's apps
+    /// colour themselves: the window, the panels, the surfaces and their
+    /// outlines lean toward `art` by `strength` (0.0 leaves the palette as it
+    /// is, 1.0 is the full wash). Text, the accent and the warning colours
+    /// stay the theme's own, so whatever theme is chosen, built in, from a
+    /// file or from the desktop, keeps its contrast and its character, and
+    /// only its backgrounds take the album's colour.
+    ///
+    /// `art` is a colour from [`Palette::tint_from_art`], already as light or
+    /// as dark as this palette's backgrounds want.
+    pub fn washed_by_art(&self, art: Color32, strength: f32) -> Self {
+        let strength = strength.clamp(0.0, 1.0);
+        if strength <= 0.0 {
+            return *self;
+        }
+        // A dark theme takes a deeper shade of the art so its backgrounds
+        // stay dark; a light one takes the art's own pastel.
+        let (toward, amounts) = if self.dark {
+            (scaled(art, 0.5), WASH_DARK)
+        } else {
+            (art, WASH_LIGHT)
+        };
+        let wash = |base: Color32, amount: f32| lean(base, toward, amount * strength);
+        Self {
+            window: wash(self.window, amounts.window),
+            panel: wash(self.panel, amounts.panel),
+            surface: wash(self.surface, amounts.surface),
+            surface_hover: wash(self.surface_hover, amounts.surface),
+            surface_active: wash(self.surface_active, amounts.surface),
+            outline: wash(self.outline, amounts.outline),
+            overlay: wash(self.overlay, amounts.panel),
+            ..*self
+        }
+    }
+}
+
+/// How far each kind of background leans toward the album's colour at the
+/// full wash.
+#[derive(Clone, Copy)]
+struct WashAmounts {
+    window: f32,
+    panel: f32,
+    surface: f32,
+    outline: f32,
+}
+
+const WASH_DARK: WashAmounts = WashAmounts {
+    window: 0.38,
+    panel: 0.42,
+    surface: 0.40,
+    outline: 0.36,
+};
+
+const WASH_LIGHT: WashAmounts = WashAmounts {
+    window: 0.16,
+    panel: 0.12,
+    surface: 0.22,
+    outline: 0.24,
+};
+
+/// `base` moved `amount` of the way toward `toward` in linear light,
+/// keeping `base`'s own opacity.
+fn lean(base: Color32, toward: Color32, amount: f32) -> Color32 {
+    let alpha = base.a();
+    let from = egui::Rgba::from(base.to_opaque());
+    let to = egui::Rgba::from(toward.to_opaque());
+    let mixed = Color32::from(from * (1.0 - amount) + to * amount);
+    Color32::from_rgba_unmultiplied(mixed.r(), mixed.g(), mixed.b(), alpha)
+}
+
+/// `color` with each channel multiplied by `factor`, in linear light.
+fn scaled(color: Color32, factor: f32) -> Color32 {
+    let rgba = egui::Rgba::from(color.to_opaque());
+    Color32::from(egui::Rgba::from_rgb(
+        rgba.r() * factor,
+        rgba.g() * factor,
+        rgba.b() * factor,
+    ))
+}
+
+/// The album colour the interface is washed with, eased from one song's
+/// colour to the next and in and out as songs with and without art come
+/// and go, so the whole window never jumps from one colour to another.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ArtWash {
+    /// The colour shown now; `None` once the wash has faded out.
+    color: Option<Color32>,
+    /// How much of the wash is shown now, from 0.0 to 1.0.
+    strength: f32,
+}
+
+impl ArtWash {
+    /// The time constant of the easing, in seconds: about three of these
+    /// and the colour has arrived.
+    const EASE_SECONDS: f32 = 0.3;
+
+    /// Moves the wash `dt` seconds toward `target`, or all the way when
+    /// `instant`, and says whether it still has a way to go.
+    pub fn step(&mut self, target: Option<Color32>, dt: f32, instant: bool) -> bool {
+        let k = if instant {
+            1.0
+        } else {
+            1.0 - (-dt.max(0.0) / Self::EASE_SECONDS).exp()
+        };
+        let goal = if target.is_some() { 1.0 } else { 0.0 };
+        if let Some(target) = target {
+            self.color = Some(match self.color {
+                // Fading in from nothing starts at the new colour rather
+                // than sweeping through a colour that was never shown.
+                Some(shown) if self.strength > 0.001 => {
+                    let next = mix(shown, target, k);
+                    if close(next, target) { target } else { next }
+                }
+                _ => target,
+            });
+        }
+        self.strength += (goal - self.strength) * k;
+        if (goal - self.strength).abs() < 0.002 {
+            self.strength = goal;
+        }
+        if self.strength <= 0.0 {
+            self.color = None;
+        }
+        self.strength != goal || (target.is_some() && self.color != target)
+    }
+
+    /// `palette` under the wash as it is shown now.
+    pub fn over(&self, palette: &Palette) -> Palette {
+        match self.color {
+            Some(color) => palette.washed_by_art(color, self.strength),
+            None => *palette,
+        }
+    }
+}
+
+/// `a` moved `t` of the way toward `b`, channel by channel.
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let (a, b) = (a.to_array(), b.to_array());
+    let channel = |i: usize| egui::lerp(f32::from(a[i])..=f32::from(b[i]), t).round() as u8;
+    Color32::from_rgba_premultiplied(channel(0), channel(1), channel(2), channel(3))
+}
+
+/// Whether two colours are a step or less apart in every channel.
+fn close(a: Color32, b: Color32) -> bool {
+    a.to_array()
+        .iter()
+        .zip(b.to_array())
+        .all(|(a, b)| a.abs_diff(b) <= 1)
+}
+
+#[cfg(test)]
+mod art_wash_tests {
+    use super::*;
+
+    const RED: Color32 = Color32::from_rgb(200, 40, 40);
+
+    #[test]
+    fn the_wash_colours_backgrounds_and_keeps_text_and_accent() {
+        for palette in [Palette::dark(), Palette::light()] {
+            let art = palette.tint_from_art([200, 40, 40]);
+            let washed = palette.washed_by_art(art, 1.0);
+            assert_ne!(washed.window, palette.window);
+            assert_ne!(washed.panel, palette.panel);
+            assert!(washed.window.r() > washed.window.b(), "leans toward red");
+            assert_eq!(washed.text, palette.text);
+            assert_eq!(washed.secondary, palette.secondary);
+            assert_eq!(washed.accent, palette.accent);
+            assert_eq!(washed.dark, palette.dark);
+        }
+    }
+
+    #[test]
+    fn no_wash_leaves_the_theme_as_it_is() {
+        let palette = Palette::dark();
+        assert_eq!(palette.washed_by_art(RED, 0.0), palette);
+        assert_eq!(ArtWash::default().over(&palette), palette);
+    }
+
+    #[test]
+    fn a_dark_theme_stays_dark_under_the_wash() {
+        let palette = Palette::dark();
+        let washed = palette.washed_by_art(palette.tint_from_art([255, 255, 0]), 1.0);
+        let light = |c: Color32| egui::Rgba::from(c).intensity();
+        assert!(light(washed.window) < 0.1, "{:?}", washed.window);
+    }
+
+    #[test]
+    fn the_wash_eases_in_and_out() {
+        let mut wash = ArtWash::default();
+        assert!(wash.step(Some(RED), 0.016, false), "still moving");
+        assert!(wash.strength > 0.0 && wash.strength < 1.0);
+        assert_eq!(wash.color, Some(RED), "fades in at the new colour");
+        assert!(!wash.step(Some(RED), 0.0, true));
+        assert_eq!(wash.strength, 1.0);
+        let blue = Color32::from_rgb(40, 40, 200);
+        assert!(wash.step(Some(blue), 0.016, false));
+        assert_ne!(wash.color, Some(blue), "moves toward it");
+        assert!(!wash.step(None, 0.0, true));
+        assert_eq!(wash, ArtWash::default());
+    }
+}
+
 impl fastframe_theme::Palette for Palette {
     fn base(base: fastframe_theme::Base) -> Self {
         match base {
