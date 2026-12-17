@@ -202,7 +202,7 @@ fn now_playing_contents(app: &mut App, ui: &mut egui::Ui) {
     // The name and the artists cannot push actions while the heart beside
     // them reads the app, so what they open waits here.
     let mut opened: Option<Action> = None;
-    let words_key = egui::Id::new(&now.uri).value();
+    let words_key = egui::Id::unique(&now.uri).value();
     egui::Sides::new().shrink_left().show(
         ui,
         |ui| {
@@ -598,7 +598,7 @@ fn heart_burst(ui: &egui::Ui, center: egui::Pos2, liked_now: bool, color: egui::
     if crate::motion::instant(ctx) {
         return;
     }
-    let id = egui::Id::new("queue-heart-burst");
+    let id = egui::Id::unique("queue-heart-burst");
     let now = ui.input(|input| input.time);
     if liked_now {
         ctx.data_mut(|data| data.insert_temp(id, now));
