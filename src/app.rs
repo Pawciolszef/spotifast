@@ -761,6 +761,11 @@ pub struct App {
     friends_generation: u64,
     pub lyrics_fullscreen: Option<bool>,
     pub lyrics_fullscreen_seen: bool,
+    /// The full screen lyrics view fills the window, not the screen.
+    pub lyrics_in_window: bool,
+    /// The queue panel shows the whole queue instead of what is playing.
+    pub queue_full: bool,
+    pub statsfm: crate::statsfm::State,
     lyrics_fullscreen_restoring: Option<bool>,
     lyrics_restore_maximized: bool,
     pub lyrics_backdrop: crate::images::LyricsBackdrop,
@@ -771,6 +776,8 @@ pub struct App {
     lyrics_retries: usize,
     /// When to ask again for lyrics a busy service didn't answer for.
     lyrics_retry_at: Option<Instant>,
+    /// The queued song whose lyrics were last looked up ahead of time.
+    lyrics_prefetched: Option<String>,
     /// `Loaded(None)` when no lyrics are available.
     pub lyrics: Loadable<Option<crate::lyrics::Lyrics>>,
     /// Whether the panel follows the current line. Manual scrolling disables
@@ -1522,6 +1529,9 @@ impl App {
             friends_generation: 0,
             lyrics_fullscreen: None,
             lyrics_fullscreen_seen: false,
+            lyrics_in_window: false,
+            queue_full: false,
+            statsfm: Default::default(),
             lyrics_fullscreen_restoring: None,
             lyrics_restore_maximized: false,
             lyrics_backdrop: Default::default(),
@@ -1529,6 +1539,7 @@ impl App {
             lyrics_uri: None,
             lyrics_retries: 0,
             lyrics_retry_at: None,
+            lyrics_prefetched: None,
             lyrics: Loadable::NotLoaded,
             lyrics_following: true,
             lyrics_line_shown: None,
@@ -2671,7 +2682,14 @@ impl App {
             device_kind: device.map(|device| device.kind.clone()),
             uri: item.uri().to_string(),
             id: item.id().map(str::to_string),
-            title: item.name().to_string(),
+            // Spotify DJ talking: the stand-in item carries the English
+            // source text, translated here where the language is known.
+            title: if crate::dj::is_narration(item.uri()) {
+                // Translators: Shown as the song title while Spotify DJ talks between songs.
+                crate::i18n::gettext(self.locale, "DJ is speaking…").into_owned()
+            } else {
+                item.name().to_string()
+            },
             subtitle: item.subtitle(),
             artists,
             album_name,
@@ -3250,10 +3268,48 @@ impl App {
                     }
                     Err(error) => log::warn!("rootlist unavailable: {error}"),
                 },
+                Event::StatsFmUser(result) => {
+                    self.statsfm.connecting = false;
+                    match result {
+                        Ok(user) => {
+                            self.statsfm.error = None;
+                            if self.settings.statsfm_user.as_deref() != Some(user.id.as_str()) {
+                                self.settings.statsfm_user = Some(user.id.clone());
+                                self.mark_settings_dirty();
+                                self.statsfm.profile = Loadable::NotLoaded;
+                                self.statsfm.track_uri = None;
+                                self.statsfm.track = Loadable::NotLoaded;
+                            }
+                            self.statsfm.user = Some(user);
+                            self.load_statsfm_profile();
+                        }
+                        Err(error) => self.statsfm.error = Some(error),
+                    }
+                }
+                Event::StatsFmProfile { id, range, result } => {
+                    if self.settings.statsfm_user.as_deref() == Some(id.as_str())
+                        && range == self.statsfm.range
+                    {
+                        self.statsfm.profile = match result {
+                            Ok(profile) => Loadable::Loaded(profile),
+                            Err(error) => Loadable::Failed(error),
+                        };
+                    }
+                }
+                Event::StatsFmTrack { uri, result } => {
+                    if self.statsfm.track_uri.as_deref() == Some(uri.as_str()) {
+                        self.statsfm.track = match result {
+                            Ok(found) => Loadable::Loaded(found),
+                            Err(error) => Loadable::Failed(error),
+                        };
+                    }
+                }
                 Event::Lyrics { uri, result } => {
                     if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
                         self.lyrics = match result {
-                            Ok(found) => Loadable::Loaded(found),
+                            Ok(found) => {
+                                Loadable::Loaded(found.map(crate::lyrics::Lyrics::in_order))
+                            }
                             Err(error) => self.lyrics_failed(error, Instant::now()),
                         };
                     }
@@ -3770,7 +3826,7 @@ impl App {
                         }
                         if matches!(self.lyrics, Loadable::Loaded(None) | Loadable::Failed(_)) {
                             self.lyrics = Loadable::NotLoaded;
-                            if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+                            if self.lyrics_wanted() {
                                 self.request_lyrics();
                             }
                         }
@@ -4689,11 +4745,60 @@ impl App {
         {
             self.refresh_queue(true);
         }
-        if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+        if self.lyrics_wanted() {
             // Fullscreen shows lyrics without the panel flag when the
             // queue column is open; a track change must refresh them.
             self.request_lyrics();
+            // The next song's lyrics are looked up while this one plays,
+            // so they are on disk the moment it starts.
+            if !self.queue.is_loading() {
+                self.refresh_queue(false);
+            }
+            self.prefetch_next_lyrics();
         }
+    }
+
+    /// Looks up the lyrics of the song queued after the playing one. The
+    /// answer is for another song, so the panel leaves it alone; every
+    /// source keeps it on disk for when that song starts.
+    fn prefetch_next_lyrics(&mut self) {
+        if self.offline || !self.lyrics_wanted() {
+            return;
+        }
+        let Some(playing) = self.now_playing().map(|now| now.uri) else {
+            return;
+        };
+        let Some(PlayableItem::Track(track)) = self
+            .queue
+            .get()
+            .and_then(|queue| queue.queue.iter().find(|item| item.uri() != playing))
+        else {
+            return;
+        };
+        if self.lyrics_prefetched.as_deref() == Some(track.uri.as_str())
+            || self.local_file(&track.uri).is_some()
+        {
+            return;
+        }
+        self.lyrics_prefetched = Some(track.uri.clone());
+        self.backend.send(Command::Lyrics(Box::new(LyricsRequest {
+            uri: track.uri.clone(),
+            query: crate::lyrics::Query {
+                artist: track
+                    .artists
+                    .first()
+                    .map(|artist| artist.name.clone())
+                    .unwrap_or_default(),
+                title: track.name.clone(),
+                album: track
+                    .album
+                    .as_ref()
+                    .map(|album| album.name.clone())
+                    .unwrap_or_default(),
+                duration_ms: track.duration_ms,
+            },
+            local_file: None,
+        })));
     }
 
     /// Asks what friends last played, unless an answer is on the way. The
@@ -5745,6 +5850,53 @@ impl App {
     }
 
     /// Note that a setting changed, so the file is saved shortly.
+    /// Ask stats.fm for the connected profile's statistics, once per range.
+    fn load_statsfm_profile(&mut self) {
+        let Some(id) = self.settings.statsfm_user.clone() else {
+            return;
+        };
+        if !matches!(self.statsfm.profile, Loadable::NotLoaded) {
+            return;
+        }
+        self.statsfm.profile = Loadable::Loading;
+        self.backend
+            .send(Command::StatsFm(crate::backend::StatsFmRequest::Profile {
+                id,
+                range: self.statsfm.range,
+            }));
+    }
+
+    /// Ask stats.fm how often the connected profile played the playing
+    /// song, once per song.
+    fn load_statsfm_track(&mut self) {
+        let Some(id) = self.settings.statsfm_user.clone() else {
+            return;
+        };
+        let Some(now) = self.now_playing() else {
+            return;
+        };
+        if self.offline || self.statsfm.track_uri.as_deref() == Some(now.uri.as_str()) {
+            return;
+        }
+        self.statsfm.track_uri = Some(now.uri.clone());
+        self.statsfm.track = Loadable::Loading;
+        self.backend
+            .send(Command::StatsFm(crate::backend::StatsFmRequest::Track {
+                id,
+                uri: now.uri,
+                title: now.title,
+                artist: now.subtitle,
+            }));
+    }
+
+    /// Whether anything on screen shows the playing song's lyrics: their
+    /// panel, the full-screen view, or the queue panel's Now playing view.
+    pub fn lyrics_wanted(&self) -> bool {
+        self.show_lyrics_panel
+            || self.lyrics_fullscreen.is_some()
+            || (self.show_queue_panel && !self.queue_full)
+    }
+
     pub fn mark_settings_dirty(&mut self) {
         self.settings_dirty = true;
     }
@@ -8976,6 +9128,7 @@ impl App {
                         .collect();
                     self.request_contains(uris);
                 }
+                self.prefetch_next_lyrics();
             }
             ApiResponse::RecentlyPlayed {
                 who,
@@ -13202,11 +13355,14 @@ impl App {
     fn leave_lyrics_fullscreen(&mut self, ctx: &egui::Context) {
         self.end_immersive();
         if let Some(was_fullscreen) = self.lyrics_fullscreen.take() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(was_fullscreen));
-            if self.lyrics_restore_maximized {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            // A view that filled the window left the window alone.
+            if !std::mem::take(&mut self.lyrics_in_window) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(was_fullscreen));
+                if self.lyrics_restore_maximized {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                }
+                self.lyrics_fullscreen_restoring = Some(was_fullscreen);
             }
-            self.lyrics_fullscreen_restoring = Some(was_fullscreen);
             self.lyrics_fullscreen_seen = false;
             self.lyrics_line_shown = None;
             if std::mem::take(&mut self.skin_return) {
@@ -14164,7 +14320,9 @@ impl App {
                 if self.show_queue_panel {
                     self.show_lyrics_panel = false;
                     self.show_friends_panel = false;
+                    self.queue_full = false;
                     self.refresh_queue(true);
+                    self.request_lyrics();
                 }
             }
             Action::ToggleLyricsPanel => {
@@ -14192,7 +14350,7 @@ impl App {
                             ctx.input(|input| input.viewport().fullscreen.unwrap_or(false))
                         }));
                     #[cfg(windows)]
-                    {
+                    if !self.lyrics_in_window {
                         // Winit's undecorated maximized Windows client area is
                         // constrained to the work area, even in fullscreen.
                         // Clear maximization before entering, then restore it
@@ -14214,9 +14372,32 @@ impl App {
                     self.lyrics_following = true;
                     self.lyrics_line_shown = None;
                     self.request_lyrics();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                    if !self.lyrics_in_window {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                    }
                 } else if !fullscreen {
                     self.leave_lyrics_fullscreen(ctx);
+                }
+            }
+            Action::ExpandLyrics => {
+                if self.lyrics_fullscreen.is_none() {
+                    self.lyrics_in_window = true;
+                    self.actions.push(Action::SetLyricsFullscreen(true));
+                }
+            }
+            Action::LyricsToScreen => {
+                if self.lyrics_fullscreen.is_some() && self.lyrics_in_window {
+                    self.lyrics_in_window = false;
+                    self.lyrics_fullscreen_seen = false;
+                    #[cfg(windows)]
+                    {
+                        self.lyrics_restore_maximized |= self.lyrics_fullscreen == Some(false)
+                            && ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+                        if self.lyrics_restore_maximized {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                        }
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                 }
             }
             Action::LyricsLineShown(line) => {
@@ -14303,6 +14484,62 @@ impl App {
                 self.settings.sidebar_grid = grid;
                 self.mark_settings_dirty();
             }
+            Action::SetSidebarRail(rail) => {
+                if self.settings.sidebar_rail != rail {
+                    self.settings.sidebar_rail = rail;
+                    self.mark_settings_dirty();
+                }
+            }
+            Action::ShowFullQueue(full) => {
+                self.queue_full = full;
+                if self.lyrics_wanted() {
+                    self.request_lyrics();
+                }
+            }
+            Action::OpenStatsFm => {
+                self.dialog = Some(Dialog::StatsFm);
+                if let Some(id) = self.settings.statsfm_user.clone() {
+                    if self.statsfm.user.is_none() {
+                        if !self.statsfm.connecting {
+                            self.statsfm.connecting = true;
+                            self.statsfm.error = None;
+                            self.backend
+                                .send(Command::StatsFm(crate::backend::StatsFmRequest::User(id)));
+                        }
+                    } else {
+                        if matches!(self.statsfm.profile, Loadable::Failed(_)) {
+                            self.statsfm.profile = Loadable::NotLoaded;
+                        }
+                        self.load_statsfm_profile();
+                    }
+                }
+            }
+            Action::ConnectStatsFm(text) => match crate::statsfm::profile_name(&text) {
+                Some(name) => {
+                    self.statsfm.connecting = true;
+                    self.statsfm.error = None;
+                    self.backend
+                        .send(Command::StatsFm(crate::backend::StatsFmRequest::User(name)));
+                }
+                None => {
+                    self.statsfm.error =
+                        Some("Type your stats.fm profile name, or paste its link.".into());
+                }
+            },
+            Action::DisconnectStatsFm => {
+                if self.settings.statsfm_user.take().is_some() {
+                    self.mark_settings_dirty();
+                }
+                self.statsfm = Default::default();
+            }
+            Action::SetStatsFmRange(range) => {
+                if range != self.statsfm.range {
+                    self.statsfm.range = range;
+                    self.statsfm.profile = Loadable::NotLoaded;
+                }
+                self.load_statsfm_profile();
+            }
+            Action::LoadStatsFmTrack => self.load_statsfm_track(),
             Action::ToggleLibraryFolder(id) => {
                 if self.collapsed_folders.contains(&id) {
                     self.collapsed_folders.retain(|held| held != &id);
@@ -15329,6 +15566,37 @@ impl App {
         }
     }
 
+    /// Gives the window back the size, place and maximized state it had
+    /// before full screen lyrics took the screen. The system may hand a
+    /// window back from full screen at the size it was created with rather
+    /// than the one it was left at, which undid a size the listener chose.
+    fn restore_window_geometry(&self, ctx: &egui::Context) {
+        let geometry = &self.window_geometry;
+        if geometry.maximized {
+            if ctx.input(|input| input.viewport().maximized != Some(true)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+            return;
+        }
+        let Some([width, height]) = geometry.size else {
+            return;
+        };
+        let zoom = ctx.zoom_factor().max(0.1);
+        let shown = ctx.input(|input| input.viewport().inner_rect.map(|rect| rect.size() * zoom));
+        let off = shown
+            .is_none_or(|shown| (shown.x - width).abs() > 2.0 || (shown.y - height).abs() > 2.0);
+        if off {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                egui::vec2(width, height) / zoom,
+            ));
+            if let Some([x, y]) = geometry.position {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                    egui::pos2(x, y) / zoom,
+                ));
+            }
+        }
+    }
+
     /// Gives the main window back its minimum size when the system has left
     /// it far under it, as Windows does when the monitor it was on goes away
     /// (#704). Once for each size the system leaves it at, so a window the
@@ -15622,6 +15890,10 @@ impl App {
             self.listening = None;
             return;
         };
+        if crate::dj::is_narration(&now.uri) {
+            self.listening = None;
+            return;
+        }
         let listening = match &mut self.listening {
             Some(held) if held.uri == now.uri => held,
             _ => {
@@ -15768,10 +16040,13 @@ impl App {
             && (!self.lyrics_restore_maximized
                 || ctx.input(|input| input.viewport().maximized == Some(true)))
         {
+            let left_for_a_window = self.lyrics_fullscreen_restoring == Some(false);
             self.lyrics_fullscreen_restoring = None;
-            self.lyrics_restore_maximized = false;
+            if !std::mem::take(&mut self.lyrics_restore_maximized) && left_for_a_window {
+                self.restore_window_geometry(ctx);
+            }
         }
-        if self.lyrics_fullscreen.is_some() {
+        if self.lyrics_fullscreen.is_some() && !self.lyrics_in_window {
             if ctx.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
                 self.lyrics_fullscreen_seen = true;
             } else if self.lyrics_fullscreen_seen {
@@ -17381,6 +17656,7 @@ mod tests {
                     .map(|i| crate::lyrics::Line {
                         at_ms: Some(i * 5000),
                         text: format!("Autoscroll lyric line {i}"),
+                        ..Default::default()
                     })
                     .collect(),
                 synced: true,
@@ -18272,6 +18548,131 @@ mod tests {
         assert!(!app.settings.custom_titlebar);
         assert!(!app.switch_intent, "the mini player is not the main window");
         assert!(!fastframe_titlebar::enabled());
+    }
+
+    fn apply_pending(app: &mut App, ctx: &egui::Context) {
+        for action in std::mem::take(&mut app.actions) {
+            app.apply(action, ctx);
+        }
+    }
+
+    /// The lyrics view can fill the window and leave it as it was, and go
+    /// on to the whole screen from there; leaving forgets the window mode.
+    #[test]
+    fn lyrics_fill_the_window_and_can_go_on_to_the_screen() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.apply(Action::ExpandLyrics, &ctx);
+        apply_pending(&mut app, &ctx);
+        assert!(app.lyrics_fullscreen.is_some());
+        assert!(app.lyrics_in_window);
+        assert!(app.show_lyrics_panel);
+
+        app.apply(Action::ExpandLyrics, &ctx);
+        assert!(app.actions.is_empty(), "already open");
+
+        app.apply(Action::LyricsToScreen, &ctx);
+        assert!(!app.lyrics_in_window, "the screen is the window's now");
+        assert!(app.lyrics_fullscreen.is_some());
+
+        app.apply(Action::SetLyricsFullscreen(false), &ctx);
+        assert!(app.lyrics_fullscreen.is_none());
+
+        app.apply(Action::ExpandLyrics, &ctx);
+        apply_pending(&mut app, &ctx);
+        app.apply(Action::SetLyricsFullscreen(false), &ctx);
+        assert!(app.lyrics_fullscreen.is_none());
+        assert!(!app.lyrics_in_window);
+        assert_eq!(
+            app.lyrics_fullscreen_restoring, None,
+            "the window was never changed, so nothing waits to be restored"
+        );
+    }
+
+    /// The sidebar narrows to its column of covers and back, and the
+    /// choice is saved.
+    #[test]
+    fn the_sidebar_narrows_to_covers_and_back() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.settings_dirty = false;
+        app.apply(Action::SetSidebarRail(true), &ctx);
+        assert!(app.settings.sidebar_rail);
+        assert!(app.settings_dirty);
+        app.apply(Action::SetSidebarRail(false), &ctx);
+        assert!(!app.settings.sidebar_rail);
+    }
+
+    /// The queue panel opens on what is playing, with its lyrics wanted;
+    /// the whole queue is a click away, and the panel opens on what is
+    /// playing again next time.
+    #[test]
+    fn the_queue_panel_opens_on_what_is_playing() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.apply(Action::ToggleQueuePanel, &ctx);
+        assert!(app.show_queue_panel);
+        assert!(!app.queue_full);
+        assert!(app.lyrics_wanted(), "the Now playing view shows lyrics");
+        app.apply(Action::ShowFullQueue(true), &ctx);
+        assert!(app.queue_full);
+        assert!(!app.lyrics_wanted(), "the whole queue shows no lyrics");
+        app.apply(Action::ToggleQueuePanel, &ctx);
+        app.apply(Action::ToggleQueuePanel, &ctx);
+        assert!(!app.queue_full);
+    }
+
+    /// A stats.fm profile is connected by a name that makes sense, and
+    /// disconnecting forgets it.
+    #[test]
+    fn a_stats_fm_profile_connects_by_name_and_disconnects() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.apply(Action::ConnectStatsFm("not a name".into()), &ctx);
+        assert!(!app.statsfm.connecting);
+        assert!(app.statsfm.error.is_some());
+        app.apply(
+            Action::ConnectStatsFm("https://stats.fm/sjoerd".into()),
+            &ctx,
+        );
+        assert!(app.statsfm.connecting);
+        assert!(app.statsfm.error.is_none());
+        app.settings.statsfm_user = Some("sjoerd".into());
+        app.settings_dirty = false;
+        app.apply(Action::DisconnectStatsFm, &ctx);
+        assert_eq!(app.settings.statsfm_user, None);
+        assert!(app.settings_dirty);
+        assert!(!app.statsfm.connecting);
+    }
+
+    /// While the lyrics are on show, the song queued next has its lyrics
+    /// looked up ahead, once; with them hidden nothing is asked.
+    #[test]
+    fn the_next_songs_lyrics_are_looked_up_ahead_once() {
+        let mut app = headless_app();
+        crate::demo::populate(&mut app);
+        app.frame_now = None;
+        let playing = app.now_playing().expect("the demo plays a song").uri;
+        let next = app
+            .queue
+            .get()
+            .and_then(|queue| queue.queue.iter().find(|item| item.uri() != playing))
+            .map(|item| item.uri().to_string());
+        assert!(next.is_some(), "the demo queues songs");
+        app.show_lyrics_panel = true;
+        app.prefetch_next_lyrics();
+        assert_eq!(app.lyrics_prefetched, None, "offline, nothing is asked");
+        // Online again; the backend itself stays offline, so nothing leaves.
+        app.offline = false;
+
+        app.show_lyrics_panel = false;
+        app.prefetch_next_lyrics();
+        assert_eq!(app.lyrics_prefetched, None, "hidden lyrics ask nothing");
+
+        app.show_lyrics_panel = true;
+        app.prefetch_next_lyrics();
+        assert_eq!(app.lyrics_prefetched, next);
+        app.backend.shutdown();
     }
 
     /// Q in lyrics fullscreen flips the queue column without leaving
@@ -29884,6 +30285,57 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// A window handed back from full screen lyrics at another size than it
+    /// was left at is given its own size and place back, and one handed
+    /// back as it was is left alone.
+    #[test]
+    fn leaving_lyrics_fullscreen_gives_the_window_its_size_back() {
+        for (restored, expected) in [
+            (egui::vec2(1280.0, 800.0), true),
+            (egui::vec2(900.0, 650.0), false),
+        ] {
+            let mut app = headless_app();
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            app.lyrics_fullscreen = Some(false);
+            app.lyrics_fullscreen_seen = true;
+            app.window_geometry.size = Some([900.0, 650.0]);
+            app.window_geometry.position = Some([100.0, 80.0]);
+            app.actions.push(Action::SetLyricsFullscreen(false));
+            let mut frame = |fullscreen: bool, rect: egui::Rect| {
+                let mut input = egui::RawInput::default();
+                let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+                viewport.fullscreen = Some(fullscreen);
+                viewport.inner_rect = Some(rect);
+                viewport.outer_rect = Some(rect);
+                let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+                output.textures_delta.clear();
+                output
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|viewport| viewport.commands.clone())
+                    .unwrap_or_default()
+            };
+            frame(
+                true,
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
+            );
+            let commands = frame(
+                false,
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), restored),
+            );
+            let resized = commands.iter().any(|command| {
+                *command == egui::ViewportCommand::InnerSize(egui::vec2(900.0, 650.0))
+            });
+            let moved = commands.iter().any(|command| {
+                *command == egui::ViewportCommand::OuterPosition(egui::pos2(100.0, 80.0))
+            });
+            assert_eq!(resized, expected, "{restored:?}: {commands:?}");
+            assert_eq!(moved, expected, "{restored:?}: {commands:?}");
+            app.backend.shutdown();
+        }
+    }
+
     #[test]
     fn reopening_lyrics_during_native_exit_keeps_the_original_window_mode() {
         let mut app = headless_app();
@@ -34794,6 +35246,7 @@ mod tests {
         app.recents.complete = true;
         app.rebuild_recents();
         app.queue_tab = QueueTab::Recents;
+        app.queue_full = true;
         app.show_queue_panel = true;
 
         let mut draw = |events| {

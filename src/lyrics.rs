@@ -1,8 +1,14 @@
-//! Lyrics for the playing track, from Spotify, a local file or LRCLIB.
+//! Lyrics for the playing track, from a local file, the AMLL TTML database,
+//! Spotify or LRCLIB.
 //!
-//! [LRCLIB](https://lrclib.net) provides plain and LRC-synced lyrics without an
-//! account or key. Spotifast tries Spotify's transcription first when the
-//! playback session is signed in, then LRCLIB.
+//! Words timed one by one come first. The [AMLL TTML
+//! database](https://github.com/amll-dev/amll-ttml-db) is a community
+//! collection of TTML lyrics, timed by the syllable, filed under Spotify
+//! track IDs and read straight from GitHub. Spotify's own transcription,
+//! when the playback session is signed in, is timed by the line, so
+//! [LRCLIB](https://lrclib.net), which needs no account or key, is asked
+//! whether it has the song timed by the word; failing both, LRCLIB's plain
+//! or LRC-synced lyrics are used.
 //!
 //! Matching starts with an exact lookup, then ranks search results. Track
 //! length is the strongest signal for distinguishing versions with the same
@@ -16,7 +22,29 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
+mod lyricsfile;
+pub mod ttml;
+
 const API: &str = "https://lrclib.net/api";
+/// The AMLL TTML database's Spotify folder: `<track id>.ttml` for each song
+/// it has, a 404 for the rest.
+const TTML_DB: &str =
+    "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/refs/heads/main/spotify-lyrics";
+/// The whole database: `metadata/raw-lyrics-index.jsonl` names every song in
+/// it, those filed under Apple Music, NetEase or QQ IDs only included, and
+/// `raw-lyrics/<file>` holds each one's TTML.
+const TTML_DB_ROOT: &str =
+    "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/refs/heads/main";
+/// How long the downloaded index of the database is used before it is
+/// fetched again.
+const TTML_INDEX_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// The index is under two megabytes; this leaves it room to grow.
+const TTML_INDEX_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// How many songs of the same name are tried before giving up.
+const TTML_NAME_CANDIDATES: usize = 4;
+/// A word-timed LRCLIB record this far from the playing track's length is
+/// timed for another recording: a word lands visibly early or late.
+const MAX_WORD_DRIFT_SECS: f64 = 3.0;
 /// Lyrics do not change; a cached answer is good for this long.
 const CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A cached "Spotify has none" is good for this long: it may be wrong, and
@@ -49,6 +77,87 @@ pub struct Line {
     /// When the line starts; `None` in lyrics that carry no timing.
     pub at_ms: Option<u32>,
     pub text: String,
+    /// Each word, or each syllable, with its own timing, when the source
+    /// times them. Joined, their texts are `text`. Empty for lyrics timed by
+    /// the line, so answers cached before words existed still read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<Word>,
+    /// Background vocals sung over the line, timed the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<Word>,
+    /// When the line ends, when the source says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u32>,
+    /// Sung by the other voice of a duet, set against the far side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opposite: bool,
+}
+
+/// A word or a syllable of a line, and when it is sung. A syllable carries
+/// no space; the space after a word belongs to the word's text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Word {
+    pub start_ms: u32,
+    pub end_ms: u32,
+    pub text: String,
+}
+
+impl Word {
+    /// How far the word is sung at `position_ms`: 0 before it starts, 1
+    /// once it has ended, and the share of its length in between, so it
+    /// fills as smoothly as it is sung.
+    pub fn progress(&self, position_ms: u32) -> f32 {
+        if position_ms < self.start_ms {
+            return 0.0;
+        }
+        if position_ms >= self.end_ms || self.end_ms <= self.start_ms {
+            return 1.0;
+        }
+        (position_ms - self.start_ms) as f32 / (self.end_ms - self.start_ms) as f32
+    }
+
+    /// Whether the word can fill letter by letter: more than one letter, in
+    /// a script whose letters stand apart. Letters that combine would be
+    /// shaped wrong drawn in two colours, so such a word fills as a whole.
+    pub fn fills_by_letter(&self) -> bool {
+        let text = self.text.trim_end();
+        text.chars().nth(1).is_some()
+            && text
+                .chars()
+                .all(|c| u32::from(c) < 0x0530 && !('\u{300}'..='\u{36f}').contains(&c))
+    }
+}
+
+/// How long a guessed word takes a letter at most, for lines timed only as
+/// a whole.
+const ESTIMATED_MS_PER_CHAR: u32 = 75;
+
+impl Line {
+    fn plain(at_ms: Option<u32>, text: String) -> Self {
+        Self {
+            at_ms,
+            text,
+            ..Self::default()
+        }
+    }
+
+    /// A line built from its timed words, starting with the first of them
+    /// unless the source says otherwise.
+    fn from_words(at_ms: Option<u32>, words: Vec<Word>, background: Vec<Word>) -> Option<Self> {
+        let text: String = words.iter().map(|word| word.text.as_str()).collect();
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        let at_ms = at_ms.or_else(|| words.first().map(|word| word.start_ms))?;
+        Some(Self {
+            at_ms: Some(at_ms),
+            text,
+            words,
+            background,
+            ..Self::default()
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +181,124 @@ impl Lyrics {
             .partition_point(|line| line.at_ms.is_some_and(|at| at <= position_ms));
         started.checked_sub(1)
     }
+
+    /// Whether any line is timed word by word.
+    /// These lyrics with a guess at word timing for every timed line that
+    /// has none, so a line timed only as a whole still fills from left to
+    /// right as it is sung instead of lighting up at once. Each word takes
+    /// a share of the line by its length, and the line fills over the time
+    /// until the next one, at most `ESTIMATED_MS_PER_CHAR` a letter.
+    pub fn with_estimated_words(mut self) -> Self {
+        if !self.synced {
+            return self;
+        }
+        let starts: Vec<Option<u32>> = self.lines.iter().map(|line| line.at_ms).collect();
+        for (index, line) in self.lines.iter_mut().enumerate() {
+            if !line.words.is_empty() || line.text.trim().is_empty() {
+                continue;
+            }
+            let Some(start) = line.at_ms else {
+                continue;
+            };
+            let next = starts[index + 1..]
+                .iter()
+                .flatten()
+                .copied()
+                .find(|&at| at > start);
+            let letters = line
+                .text
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count()
+                .max(1) as u32;
+            let by_letters = letters.saturating_mul(ESTIMATED_MS_PER_CHAR);
+            let span = match next {
+                Some(next) => by_letters.min((next - start).saturating_mul(9) / 10),
+                None => by_letters,
+            }
+            .max(1);
+            let mut words = Vec::new();
+            let mut done = 0u32;
+            for piece in line.text.split_inclusive(' ') {
+                let size = piece.chars().filter(|c| !c.is_whitespace()).count() as u32;
+                let from = start + span * done / letters;
+                done += size;
+                let to = start + span * done / letters;
+                words.push(Word {
+                    start_ms: from,
+                    end_ms: to.max(from + 1),
+                    text: piece.to_string(),
+                });
+            }
+            line.words = words;
+        }
+        self
+    }
+
+    /// These lyrics with their timed lines in the order they are sung, and
+    /// each line's words too. A source that lists a duet by singer, or a
+    /// line after one it overlaps, would otherwise send the sung line back
+    /// and forth: the sung line is found by its start among the others.
+    pub fn in_order(mut self) -> Self {
+        if self.synced {
+            self.lines.sort_by_key(|line| line.at_ms);
+            for line in &mut self.lines {
+                line.words.sort_by_key(|word| word.start_ms);
+                line.background.sort_by_key(|word| word.start_ms);
+            }
+        }
+        self
+    }
+
+    pub fn has_words(&self) -> bool {
+        self.synced && self.lines.iter().any(|line| !line.words.is_empty())
+    }
+
+    /// Whether a word of the sung line is being sung at `position_ms`, so
+    /// the view moves every frame.
+    pub fn singing(&self, position_ms: u32) -> bool {
+        self.active_line(position_ms)
+            .map(|at| &self.lines[at])
+            .is_some_and(|line| {
+                line.words
+                    .iter()
+                    .chain(&line.background)
+                    .any(|word| word.start_ms <= position_ms && position_ms < word.end_ms)
+            })
+    }
+
+    /// When, after `position_ms`, the picture next changes: a line or one of
+    /// the sung line's words starts. The view waits for it rather than
+    /// drawing every frame.
+    pub fn next_change(&self, position_ms: u32) -> Option<u32> {
+        if !self.synced {
+            return None;
+        }
+        let next_line = self.lines[self.active_line(position_ms).map_or(0, |at| at + 1)..]
+            .iter()
+            .filter_map(|line| line.at_ms)
+            .find(|at| *at > position_ms);
+        let next_word = self
+            .active_line(position_ms)
+            .map(|at| &self.lines[at])
+            .into_iter()
+            .flat_map(|line| line.words.iter().chain(&line.background))
+            .map(|word| word.start_ms)
+            .filter(|at| *at > position_ms)
+            .min();
+        match (next_line, next_word) {
+            (Some(line), Some(word)) => Some(line.min(word)),
+            (line, word) => line.or(word),
+        }
+    }
+}
+
+/// The ID of a `spotify:track:` URI, only when it has the shape of one: it
+/// names cache files and goes into request paths, so anything else, a `/`
+/// or `..` included, is refused rather than used.
+pub fn spotify_track_id(uri: &str) -> Option<&str> {
+    let id = uri.strip_prefix("spotify:track:")?;
+    (id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())).then_some(id)
 }
 
 /// Parses Spotify's `color-lyrics` response.
@@ -96,10 +323,7 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
                         .or_else(|| value.as_u64().and_then(|n| u32::try_from(n).ok()))
                 })
                 .filter(|_| synced);
-            Some(Line {
-                at_ms,
-                text: text.to_string(),
-            })
+            Some(Line::plain(at_ms, text.to_string()))
         })
         .collect();
     if lines.is_empty() {
@@ -171,6 +395,350 @@ async fn fetch_from(
     };
     write_cache(&cache_path, &found);
     Ok(found)
+}
+
+/// Word-timed lyrics for a Spotify track from the AMLL TTML database, using
+/// the disk cache when available. `track_id` comes from
+/// [`spotify_track_id`], so it is safe in a path and a URL.
+pub async fn fetch_ttml_db(
+    http: &reqwest::Client,
+    cache_dir: &Path,
+    track_id: &str,
+) -> Result<Option<Lyrics>> {
+    fetch_ttml_db_from(http, TTML_DB, cache_dir, track_id).await
+}
+
+async fn fetch_ttml_db_from(
+    http: &reqwest::Client,
+    base: &str,
+    cache_dir: &Path,
+    track_id: &str,
+) -> Result<Option<Lyrics>> {
+    let cache_path = cache_dir.join(format!("ttml-db-{track_id}.json"));
+    // The database grows, so a "none" is asked again after a week.
+    if let Some(cached) = cached(&cache_path) {
+        return Ok(cached);
+    }
+    let result = tokio::time::timeout(LOOKUP_TIMEOUT, ttml_db_lookup(http, base, track_id))
+        .await
+        .context("the TTML lyrics database did not respond in time")
+        .and_then(|result| result);
+    let found = match result {
+        Ok(found) => found,
+        Err(error) => return previously_found(&cache_path).map(Some).ok_or(error),
+    };
+    write_cache(&cache_path, &found);
+    Ok(found)
+}
+
+async fn ttml_db_lookup(
+    http: &reqwest::Client,
+    base: &str,
+    track_id: &str,
+) -> Result<Option<Lyrics>> {
+    let text = download(http, &format!("{base}/{track_id}.ttml"), ttml::MAX_BYTES).await?;
+    Ok(text
+        .and_then(|text| ttml::parse(&text))
+        .filter(|lyrics| lyrics.synced))
+}
+
+/// The text at `url`, or `None` when it is missing or larger than `limit`.
+async fn download(http: &reqwest::Client, url: &str, limit: usize) -> Result<Option<String>> {
+    let mut response = http
+        .get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("cannot reach the TTML lyrics database")?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        anyhow::bail!("the TTML lyrics database answered {status}");
+    }
+    // Read no more than a document could hold.
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("the TTML lyrics database stopped answering")?
+    {
+        if body.len() + chunk.len() > limit {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8(body).ok())
+}
+
+/// One song in the database's index, as much of it as a name match needs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct IndexEntry {
+    titles: Vec<String>,
+    artists: Vec<String>,
+    file: String,
+}
+
+/// Word-timed lyrics from the AMLL TTML database found by the song's title
+/// and artist, for the songs it files under another service's ID: many were
+/// transcribed from Apple Music, NetEase or QQ Music. Only lyrics that end
+/// within the playing track's length are kept.
+pub async fn fetch_ttml_db_by_name(
+    http: &reqwest::Client,
+    cache_dir: &Path,
+    query: &Query,
+) -> Result<Option<Lyrics>> {
+    fetch_ttml_db_by_name_from(http, TTML_DB_ROOT, cache_dir, query).await
+}
+
+async fn fetch_ttml_db_by_name_from(
+    http: &reqwest::Client,
+    root: &str,
+    cache_dir: &Path,
+    query: &Query,
+) -> Result<Option<Lyrics>> {
+    let cache_path = cache_dir.join(format!("ttml-db-name-{}.json", cache_key(query)));
+    if let Some(cached) = cached(&cache_path) {
+        return Ok(cached);
+    }
+    let result = tokio::time::timeout(LOOKUP_TIMEOUT, async {
+        let index = ttml_index(http, root, cache_dir).await?;
+        for entry in name_matches(&index, query)
+            .into_iter()
+            .take(TTML_NAME_CANDIDATES)
+        {
+            let url = format!("{root}/raw-lyrics/{}", entry.file);
+            let Some(text) = download(http, &url, ttml::MAX_BYTES).await? else {
+                continue;
+            };
+            if let Some(lyrics) = ttml::parse(&text).filter(|lyrics| lyrics.synced)
+                && fits_length(&lyrics, query.duration_ms)
+            {
+                return Ok(Some(lyrics));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .context("the TTML lyrics database did not respond in time")
+    .and_then(|result| result);
+    let found = match result {
+        Ok(found) => found,
+        Err(error) => return previously_found(&cache_path).map(Some).ok_or(error),
+    };
+    write_cache(&cache_path, &found);
+    Ok(found)
+}
+
+/// Whether timed lyrics could belong to a track `duration_ms` long: the
+/// last word ends before the track does, give or take a few seconds.
+fn fits_length(lyrics: &Lyrics, duration_ms: u32) -> bool {
+    if duration_ms == 0 {
+        return true;
+    }
+    let last = lyrics
+        .lines
+        .iter()
+        .flat_map(|line| {
+            line.words
+                .iter()
+                .chain(&line.background)
+                .map(|word| word.end_ms)
+                .chain(line.at_ms)
+        })
+        .max()
+        .unwrap_or(0);
+    // A shorter cut ends before the last word; a longer one, an extended
+    // mix, sings its last word minutes before it ends.
+    last <= duration_ms.saturating_add(3_000) && last.saturating_add(120_000) >= duration_ms
+}
+
+/// Index entries whose title and artist match `query`, best first.
+fn name_matches<'a>(index: &'a [IndexEntry], query: &Query) -> Vec<&'a IndexEntry> {
+    let title = normalize(&clean_title(&query.title));
+    let artist = clean_artist(&query.artist);
+    if title.is_empty() || artist.is_empty() {
+        return Vec::new();
+    }
+    index
+        .iter()
+        .filter(|entry| {
+            entry
+                .titles
+                .iter()
+                .any(|name| normalize(&clean_title(name)) == title)
+                && entry.artists.iter().any(|name| {
+                    name.split(['/', ',', '&', '\u{3001}'])
+                        .any(|part| loose_match(part.trim(), &artist))
+                })
+        })
+        .collect()
+}
+
+/// The database's index, from the disk while it is under a week old, from
+/// GitHub otherwise; an old copy still serves when GitHub cannot be reached.
+async fn ttml_index(
+    http: &reqwest::Client,
+    root: &str,
+    cache_dir: &Path,
+) -> Result<Vec<IndexEntry>> {
+    let path = cache_dir.join("ttml-db-index.json");
+    let stored =
+        || -> Option<Vec<IndexEntry>> { serde_json::from_slice(&std::fs::read(&path).ok()?).ok() };
+    if !older_than(&path, TTML_INDEX_LIFETIME)
+        && let Some(index) = stored()
+    {
+        return Ok(index);
+    }
+    let url = format!("{root}/metadata/raw-lyrics-index.jsonl");
+    let text = match download(http, &url, TTML_INDEX_MAX_BYTES).await {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(stored().unwrap_or_default()),
+        Err(error) => return stored().ok_or(error),
+    };
+    let index = read_index(&text);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&index) {
+        let _ = std::fs::write(&path, bytes);
+    }
+    Ok(index)
+}
+
+/// The entries of `raw-lyrics-index.jsonl`, skipping any line that does not
+/// read or names a file that could leave the `raw-lyrics` folder.
+fn read_index(text: &str) -> Vec<IndexEntry> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        metadata: Vec<(String, Vec<String>)>,
+        raw_lyric_file: String,
+    }
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Row>(line).ok())
+        .filter(|row| {
+            let file = &row.raw_lyric_file;
+            file.ends_with(".ttml")
+                && !file.contains("..")
+                && file
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+        })
+        .map(|row| {
+            let values = |key: &str| -> Vec<String> {
+                row.metadata
+                    .iter()
+                    .filter(|(name, _)| name == key)
+                    .flat_map(|(_, values)| values.iter().cloned())
+                    .collect()
+            };
+            IndexEntry {
+                titles: values("musicName"),
+                artists: values("artists"),
+                file: row.raw_lyric_file,
+            }
+        })
+        .filter(|entry| !entry.titles.is_empty() && !entry.artists.is_empty())
+        .collect()
+}
+
+/// LRCLIB's lyrics for `query` only when they are timed word by word and
+/// for this recording, using the disk cache when available. For a song
+/// whose lyrics already came, timed by the line, from Spotify.
+pub async fn fetch_words(
+    http: &reqwest::Client,
+    cache_dir: &Path,
+    query: &Query,
+) -> Result<Option<Lyrics>> {
+    fetch_words_from(http, API, cache_dir, query).await
+}
+
+async fn fetch_words_from(
+    http: &reqwest::Client,
+    api: &str,
+    cache_dir: &Path,
+    query: &Query,
+) -> Result<Option<Lyrics>> {
+    let cache_path = cache_dir.join(format!("words-{}.json", cache_key(query)));
+    if let Some(cached) = cached(&cache_path) {
+        return Ok(cached);
+    }
+    let result = tokio::time::timeout(LOOKUP_TIMEOUT, words_lookup(http, api, query))
+        .await
+        .context("lyrics service did not respond in time")
+        .and_then(|result| result);
+    let found = match result {
+        Ok(found) => found,
+        Err(error) => return previously_found(&cache_path).map(Some).ok_or(error),
+    };
+    write_cache(&cache_path, &found);
+    Ok(found)
+}
+
+/// The exact lookup, then a search, each kept only when word-timed and
+/// within a few seconds of the playing track.
+async fn words_lookup(http: &reqwest::Client, api: &str, query: &Query) -> Result<Option<Lyrics>> {
+    let title = clean_title(&query.title);
+    let artist = clean_artist(&query.artist);
+    if title.is_empty() || artist.is_empty() || query.duration_ms == 0 {
+        return Ok(None);
+    }
+    let duration = (query.duration_ms / 1000).to_string();
+    let mut exact = vec![
+        ("artist_name", artist.as_str()),
+        ("track_name", title.as_str()),
+        ("duration", duration.as_str()),
+    ];
+    if !query.album.trim().is_empty() {
+        exact.push(("album_name", query.album.trim()));
+    }
+    let fits = |record: &Record| {
+        record.duration.is_some_and(|seconds| {
+            (seconds - f64::from(query.duration_ms) / 1000.0).abs() <= MAX_WORD_DRIFT_SECS
+        })
+    };
+    if let Some(record) = get_from::<Record>(http, api, "/get", &exact).await?
+        && fits(&record)
+        && let Some(lines) = record.word_lines()
+    {
+        return Ok(Some(Lyrics {
+            lines,
+            synced: true,
+            instrumental: false,
+        }));
+    }
+    let candidates = get_from::<Vec<Record>>(
+        http,
+        api,
+        "/search",
+        &[
+            ("artist_name", artist.as_str()),
+            ("track_name", title.as_str()),
+        ],
+    )
+    .await?
+    .unwrap_or_default();
+    let timed = candidates
+        .into_iter()
+        .filter(|record| record.has_word_sync && fits(record))
+        .collect();
+    Ok(pick(timed, query)
+        .and_then(|record| record.word_lines())
+        .map(|lines| Lyrics {
+            lines,
+            synced: true,
+            instrumental: false,
+        }))
 }
 
 async fn lookup(http: &reqwest::Client, api: &str, query: &Query) -> Result<Option<Lyrics>> {
@@ -330,9 +898,26 @@ struct Record {
     instrumental: bool,
     synced_lyrics: Option<String>,
     plain_lyrics: Option<String>,
+    /// LRCLIB's own document for the record, with word timings when
+    /// `has_word_sync` says so.
+    lyricsfile: Option<String>,
+    has_word_sync: bool,
 }
 
 impl Record {
+    /// The record's lines with their words, when LRCLIB times it word by
+    /// word and its Lyricsfile reads whole.
+    fn word_lines(&self) -> Option<Vec<Line>> {
+        if !self.has_word_sync {
+            return None;
+        }
+        let lines = lyricsfile::parse(self.lyricsfile.as_deref()?)?;
+        lines
+            .iter()
+            .any(|line| !line.words.is_empty())
+            .then_some(lines)
+    }
+
     fn synced(&self) -> Option<&str> {
         self.synced_lyrics
             .as_deref()
@@ -352,6 +937,13 @@ impl Record {
                 ..Lyrics::default()
             });
         }
+        if let Some(lines) = self.word_lines() {
+            return Some(Lyrics {
+                lines,
+                synced: true,
+                instrumental: false,
+            });
+        }
         if let Some(synced) = self.synced() {
             let lines = parse_lrc(synced);
             if !lines.is_empty() {
@@ -366,10 +958,7 @@ impl Record {
         Some(Lyrics {
             lines: plain
                 .lines()
-                .map(|line| Line {
-                    at_ms: None,
-                    text: line.trim_end().to_string(),
-                })
+                .map(|line| Line::plain(None, line.trim_end().to_string()))
                 .collect(),
             synced: false,
             instrumental: false,
@@ -395,8 +984,11 @@ fn score(record: &Record, query: &Query) -> Option<i64> {
         }
         score += ((MAX_DRIFT_SECS - drift) * 10.0) as i64;
     }
-    // Timing is the point, so a synced upload wins a tie.
-    if record.synced().is_some() {
+    // Timing is the point, so a synced upload wins a tie, and one timed
+    // word by word wins over one timed by the line.
+    if record.has_word_sync {
+        score += 260;
+    } else if record.synced().is_some() {
         score += 200;
     } else if record.plain().is_some() {
         score += 50;
@@ -663,10 +1255,7 @@ pub fn from_text(text: &str) -> Option<Lyrics> {
         lines: text
             .trim()
             .lines()
-            .map(|line| Line {
-                at_ms: None,
-                text: line.trim_end().to_string(),
-            })
+            .map(|line| Line::plain(None, line.trim_end().to_string()))
             .collect(),
         synced: false,
         instrumental: false,
@@ -691,22 +1280,103 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
             continue;
         }
         let body = rest.trim();
+        // Enhanced LRC times each word with an inline `<mm:ss.xx>`; a line
+        // that repeats under several stamps cannot carry one set of them.
+        if let [at_ms] = times[..]
+            && let Some(words) = enhanced_words(body)
+            && let Some(line) = Line::from_words(Some(at_ms), words, Vec::new())
+        {
+            lines.push(line);
+            continue;
+        }
+        let body = strip_word_stamps(body);
         for at_ms in times {
-            lines.push(Line {
-                at_ms: Some(at_ms),
-                text: body.to_string(),
-            });
+            lines.push(Line::plain(Some(at_ms), body.clone()));
         }
     }
     lines.sort_by_key(|line| line.at_ms);
     lines
 }
 
+/// The words of an Enhanced LRC line, each starting at the `<mm:ss.xx>`
+/// before it and ending at the next. `None` for a line without them.
+fn enhanced_words(body: &str) -> Option<Vec<Word>> {
+    let mut words: Vec<Word> = Vec::new();
+    // Text ahead of every stamp has no time of its own: it is sung with the
+    // first timed word.
+    let mut head = String::new();
+    let mut pending: Option<u32> = None;
+    let mut seen = false;
+    let mut rest = body;
+    while !rest.is_empty() {
+        if let Some((at_ms, length)) = stamp_in(rest, '<', '>') {
+            seen = true;
+            if let Some(last) = words.last_mut()
+                && last.end_ms == last.start_ms
+            {
+                last.end_ms = at_ms.max(last.start_ms);
+            }
+            pending = Some(at_ms);
+            rest = &rest[length..];
+            continue;
+        }
+        let end = until_next_angle(rest);
+        let text = &rest[..end];
+        rest = &rest[end..];
+        match (pending.take(), words.last_mut()) {
+            (Some(start_ms), _) => {
+                let mut text_of_word = std::mem::take(&mut head);
+                text_of_word.push_str(text);
+                words.push(Word {
+                    start_ms,
+                    end_ms: start_ms,
+                    text: text_of_word,
+                });
+            }
+            (None, Some(last)) => last.text.push_str(text),
+            (None, None) => head.push_str(text),
+        }
+    }
+    words.retain(|word| !word.text.is_empty());
+    (seen && !words.is_empty()).then_some(words)
+}
+
+/// `body` without its inline word stamps.
+fn strip_word_stamps(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while !rest.is_empty() {
+        if let Some((_, length)) = stamp_in(rest, '<', '>') {
+            rest = &rest[length..];
+            continue;
+        }
+        let end = until_next_angle(rest);
+        out.push_str(&rest[..end]);
+        rest = &rest[end..];
+    }
+    out.trim().to_string()
+}
+
+/// How far `text` runs before the next `<` after its first character, so a
+/// `<` that opens no stamp is kept as text and the scan always moves on.
+fn until_next_angle(text: &str) -> usize {
+    text.char_indices()
+        .skip(1)
+        .find(|(_, c)| *c == '<')
+        .map_or(text.len(), |(at, _)| at)
+}
+
 /// A timestamp at the head of `text`: its milliseconds and its length.
 fn leading_stamp(text: &str) -> Option<(u32, usize)> {
-    let inner = text.strip_prefix('[')?;
-    let close = inner.find(']')?;
-    let stamp = &inner[..close];
+    stamp_in(text, '[', ']')
+}
+
+/// A `mm:ss.xx` stamp between `open` and `close` at the head of `text`: its
+/// milliseconds and its length with the brackets.
+fn stamp_in(text: &str, open: char, close: char) -> Option<(u32, usize)> {
+    let inner = text.strip_prefix(open)?;
+    let end = inner.find(close)?;
+    let stamp = &inner[..end];
     let (minutes, seconds) = stamp.split_once(':')?;
     let (seconds, fraction) = match seconds.find(['.', ':']) {
         Some(dot) => (&seconds[..dot], Some(&seconds[dot + 1..])),
@@ -722,7 +1392,12 @@ fn leading_stamp(text: &str) -> Option<(u32, usize)> {
         Some(_) => return None,
         None => 0,
     };
-    Some((minutes * 60_000 + seconds * 1_000 + fraction_ms, close + 2))
+    // A stamp no song reaches is not a time, however many digits it has.
+    let at_ms = minutes
+        .checked_mul(60_000)?
+        .checked_add(seconds.checked_mul(1_000)?)?
+        .checked_add(fraction_ms)?;
+    Some((at_ms, end + 2))
 }
 
 // ---- cache ------------------------------------------------------------------
@@ -733,9 +1408,11 @@ struct Cached {
 }
 
 fn cache_key(query: &Query) -> String {
+    // `words` marks answers read since word timings were: an older one
+    // would hide a song's word timing for a month.
     let digest = Sha1::digest(
         format!(
-            "{}|{}|{}|{}",
+            "words|{}|{}|{}|{}",
             query.artist, query.title, query.album, query.duration_ms
         )
         .as_bytes(),
@@ -771,6 +1448,45 @@ fn write_cache(path: &Path, found: &Option<Lyrics>) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_line_timed_as_a_whole_gets_words_that_fill_across_it() {
+        let lyrics = Lyrics {
+            lines: vec![
+                Line::plain(Some(1_000), "ab cd".into()),
+                Line::plain(Some(1_400), "efgh".into()),
+                Line::plain(Some(9_000), String::new()),
+            ],
+            synced: true,
+            ..Lyrics::default()
+        }
+        .with_estimated_words();
+        let first = &lyrics.lines[0].words;
+        // Four letters take 300 ms, within the 360 the next line leaves,
+        // shared by length.
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].text, "ab ");
+        assert_eq!((first[0].start_ms, first[0].end_ms), (1_000, 1_150));
+        assert_eq!((first[1].start_ms, first[1].end_ms), (1_150, 1_300));
+        let joined: String = first.iter().map(|word| word.text.as_str()).collect();
+        assert_eq!(joined, "ab cd");
+        assert_eq!(lyrics.lines[1].words[0].end_ms, 1_700);
+        assert!(lyrics.lines[2].words.is_empty());
+    }
+
+    #[test]
+    fn a_line_with_little_time_fills_before_the_next_one() {
+        let lyrics = Lyrics {
+            lines: vec![
+                Line::plain(Some(0), "abcdefghij".into()),
+                Line::plain(Some(500), "k".into()),
+            ],
+            synced: true,
+            ..Lyrics::default()
+        }
+        .with_estimated_words();
+        assert_eq!(lyrics.lines[0].words[0].end_ms, 450);
+    }
     use super::*;
 
     /// A local LRCLIB that gives each request, in turn, one of `answers`.
@@ -1020,6 +1736,7 @@ mod tests {
             instrumental: false,
             synced_lyrics: synced.then(|| "[00:01.00] a".to_string()),
             plain_lyrics: Some("a".to_string()),
+            ..Record::default()
         }
     }
 
@@ -1088,5 +1805,272 @@ mod tests {
         assert_eq!(plain.lines.len(), 1);
         let nothing = Record::default();
         assert!(nothing.lyrics().is_none());
+    }
+
+    #[test]
+    fn enhanced_lrc_times_each_word_and_keeps_other_text() {
+        let lines = parse_lrc(
+            "[00:01.00]<00:01.00>Hel<00:01.50>lo <00:02.00>wörld<00:03.00>\n\
+             [00:04.00]żółw <3\n\
+             [99999999:00.00]Never\n",
+        );
+        assert_eq!(lines.len(), 2, "a stamp past any song is no line");
+        assert_eq!(lines[0].text, "Hello wörld");
+        let words: Vec<_> = lines[0]
+            .words
+            .iter()
+            .map(|word| (word.start_ms, word.end_ms, word.text.as_str()))
+            .collect();
+        assert_eq!(
+            words,
+            [
+                (1_000, 1_500, "Hel"),
+                (1_500, 2_000, "lo "),
+                (2_000, 3_000, "wörld")
+            ]
+        );
+        assert_eq!(lines[1].text, "żółw <3", "a `<` that opens no stamp stays");
+        assert!(lines[1].words.is_empty());
+    }
+
+    #[test]
+    fn the_view_wakes_for_the_next_word_or_line() {
+        let lyrics = Lyrics {
+            lines: parse_lrc("[00:01.00]<00:01.00>One <00:01.40>two\n[00:05.00]Next\n"),
+            synced: true,
+            instrumental: false,
+        };
+        assert!(lyrics.has_words());
+        assert_eq!(lyrics.next_change(0), Some(1_000));
+        assert_eq!(lyrics.next_change(1_100), Some(1_400), "the next word");
+        assert!(lyrics.singing(1_100));
+        assert!(!lyrics.singing(4_000), "between lines nothing moves");
+        assert_eq!(lyrics.next_change(2_000), Some(5_000), "then the next line");
+        assert_eq!(lyrics.next_change(6_000), None);
+    }
+
+    #[test]
+    fn a_word_fills_over_the_time_it_is_sung() {
+        let word = Word {
+            start_ms: 1_000,
+            end_ms: 1_800,
+            text: "love ".into(),
+        };
+        assert_eq!(word.progress(999), 0.0);
+        assert_eq!(word.progress(1_200), 0.25);
+        assert_eq!(word.progress(1_800), 1.0);
+        assert!(word.fills_by_letter());
+        let joined = Word {
+            text: "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}".into(),
+            ..word.clone()
+        };
+        assert!(!joined.fills_by_letter(), "Devanagari fills whole");
+        let instant = Word {
+            end_ms: 1_000,
+            ..word
+        };
+        assert_eq!(instant.progress(1_000), 1.0);
+    }
+
+    #[test]
+    fn only_a_real_track_id_is_taken_from_a_uri() {
+        assert_eq!(
+            spotify_track_id("spotify:track:4uLU6hMCjMI75M1A2tKUQC"),
+            Some("4uLU6hMCjMI75M1A2tKUQC")
+        );
+        for uri in [
+            "spotify:track:/../../x",
+            "spotify:track:4uLU6hMCjMI75M1A2tKU..",
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQCX",
+            "spotify:episode:4uLU6hMCjMI75M1A2tKUQC",
+            "spotify:local:a:b:c:1",
+        ] {
+            assert_eq!(spotify_track_id(uri), None, "{uri}");
+        }
+    }
+
+    fn temp_cache(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("spotifast-lyrics-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    const TTML: &str = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="1s" end="2s"><span begin="1s" end="1.5s">Word</span> <span begin="1.5s" end="2s">timed</span></p></div></body></tt>"#;
+
+    #[tokio::test]
+    async fn the_ttml_database_is_asked_by_track_id_and_remembered() {
+        let id = "4uLU6hMCjMI75M1A2tKUQC";
+        let cache = temp_cache("ttml-db");
+        let http = reqwest::Client::new();
+        let (api, server) = lrclib(vec![format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TTML}",
+            TTML.len()
+        )])
+        .await;
+        let found = fetch_ttml_db_from(&http, &api, &cache, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(found.has_words());
+        assert_eq!(found.lines[0].text, "Word timed");
+        assert_eq!(server.await.unwrap(), [format!("/{id}.ttml")]);
+        // The server is gone; the answer comes from the cache.
+        let again = fetch_ttml_db_from(&http, &api, &cache, id).await.unwrap();
+        assert_eq!(again, Some(found));
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[tokio::test]
+    async fn a_song_missing_from_the_ttml_database_is_a_remembered_none() {
+        let id = "000000000000000000none";
+        let cache = temp_cache("ttml-db-none");
+        let http = reqwest::Client::new();
+        let (api, server) = lrclib(vec![
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ])
+        .await;
+        assert_eq!(
+            fetch_ttml_db_from(&http, &api, &cache, id).await.unwrap(),
+            None
+        );
+        server.await.unwrap();
+        assert_eq!(
+            fetch_ttml_db_from(&http, &api, &cache, id).await.unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[tokio::test]
+    async fn a_song_filed_under_another_service_is_found_by_name() {
+        let cache = temp_cache("ttml-db-name");
+        let http = reqwest::Client::new();
+        let index = [
+            r#"{"metadata":[["musicName",["Other Song"]],["artists",["Artist"]]],"rawLyricFile":"1-1-a.ttml"}"#,
+            r#"{"metadata":[["musicName",["Song"]],["artists",["Someone / Artist"]],["appleMusicId",["1"]]],"rawLyricFile":"2-2-b.ttml"}"#,
+            r#"{"metadata":[["musicName",["Song"]],["artists",["Artist"]]],"rawLyricFile":"../escape.ttml"}"#,
+        ]
+        .join("\n");
+        let file = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let (api, server) = lrclib(vec![file(&index), file(TTML)]).await;
+        let found = fetch_ttml_db_by_name_from(&http, &api, &cache, &outage_query())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(found.has_words());
+        assert_eq!(
+            server.await.unwrap(),
+            ["/metadata/raw-lyrics-index.jsonl", "/raw-lyrics/2-2-b.ttml"],
+            "the matching song only, and never a path that leaves the folder"
+        );
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn lyrics_must_fit_inside_the_track() {
+        let lyrics = Lyrics {
+            lines: parse_lrc("[00:01.00]<00:01.00>One <00:100.00>two<00:110.00>\n"),
+            synced: true,
+            instrumental: false,
+        };
+        assert!(fits_length(&lyrics, 120_000));
+        assert!(!fits_length(&lyrics, 100_000), "a shorter cut");
+        assert!(!fits_length(&lyrics, 300_000), "an extended mix");
+    }
+
+    fn word_record(duration: f64) -> String {
+        let lyricsfile = "lines:\n- text: Same old\n  start_ms: 1000\n  end_ms: 2000\n  words:\n  - text: 'Same '\n    start_ms: 1000\n  - text: old\n    start_ms: 1500\n";
+        serde_json::json!({
+            "trackName": "Song",
+            "artistName": "Artist",
+            "duration": duration,
+            "syncedLyrics": "[00:01.00] Same old",
+            "hasWordSync": true,
+            "lyricsfile": lyricsfile,
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn word_timings_come_from_lrclib_for_the_same_recording_only() {
+        let http = reqwest::Client::new();
+        let query = outage_query();
+
+        let cache = temp_cache("words-exact");
+        let (api, server) = lrclib(vec![answer(&word_record(120.0))]).await;
+        let found = fetch_words_from(&http, &api, &cache, &query)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.lines[0].words[1].start_ms, 1_500);
+        assert_eq!(server.await.unwrap(), ["/get"]);
+        let _ = std::fs::remove_dir_all(cache);
+
+        // Ten seconds longer is another recording: its words would land
+        // late, so the line timing stays.
+        let cache = temp_cache("words-drift");
+        let (api, server) = lrclib(vec![
+            answer(&word_record(130.0)),
+            answer(&format!("[{}]", word_record(130.0))),
+        ])
+        .await;
+        assert_eq!(
+            fetch_words_from(&http, &api, &cache, &query).await.unwrap(),
+            None
+        );
+        assert_eq!(server.await.unwrap(), ["/get", "/search"]);
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn a_word_timed_record_is_read_with_its_words_and_preferred() {
+        let record: Record = serde_json::from_str(&word_record(120.0)).unwrap();
+        let lyrics = record.lyrics().unwrap();
+        assert!(lyrics.has_words());
+        let line_timed = record_with_lrc();
+        assert!(score(&record, &outage_query()) > score(&line_timed, &outage_query()));
+    }
+
+    fn record_with_lrc() -> Record {
+        record("Song", "Artist", 120.0, true)
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::{Line, Lyrics};
+
+    /// Lines listed out of order are put in the order they are sung, so the
+    /// sung line only ever moves on.
+    #[test]
+    fn timed_lines_are_put_in_the_order_they_are_sung() {
+        let line = |at: u32, text: &str| Line {
+            at_ms: Some(at),
+            text: text.into(),
+            ..Line::default()
+        };
+        let lyrics = Lyrics {
+            lines: vec![line(5_000, "b"), line(1_000, "a"), line(9_000, "c")],
+            synced: true,
+            instrumental: false,
+        }
+        .in_order();
+        let texts: Vec<&str> = lyrics.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["a", "b", "c"]);
+        assert_eq!(lyrics.active_line(6_000), Some(1));
+        // Untimed words keep the order the text has.
+        let text = Lyrics {
+            lines: vec![line(5_000, "b"), line(1_000, "a")],
+            synced: false,
+            instrumental: false,
+        }
+        .in_order();
+        assert_eq!(text.lines[0].text, "b");
     }
 }

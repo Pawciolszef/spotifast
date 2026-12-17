@@ -89,7 +89,9 @@ clients. Spotifast uses its session for:
   service Spotify's own clients edit, so the other copies keep their place
   and dates. Without local playback it refuses that removal instead of taking
   every copy.
-- **Lyrics** when Spotify has them.
+- **Lyrics** when Spotify has them, timed by the line. Words timed one by
+  one come from outside Spotify: the community AMLL TTML database, filed
+  under Spotify track IDs, and LRCLIB.
 - **Artist popular tracks.** The account's market-specific ranking and batched
   track details, with the Web API as fallback when the session cannot
   supply them. This uses librespot's existing metadata support.
@@ -210,8 +212,8 @@ librespot provides:
   ([issue #1002](https://github.com/crmne/spotifast/issues/1002)). Spotify
   has no cover or lyrics for a local file either, so Spotifast reads them
   from the file: the picture in its tags (an MP3's ID3 `APIC` frame or a
-  FLAC `PICTURE` block), and the words in a `.lrc` file of the same name
-  beside it or in its tags (ID3 `USLT` or a `LYRICS` comment), before
+  FLAC `PICTURE` block), and the words in a `.ttml` or `.lrc` file of the
+  same name beside it or in its tags (ID3 `USLT` or a `LYRICS` comment), before
   asking LRCLIB
   ([issue #1001](https://github.com/crmne/spotifast/issues/1001)).
 

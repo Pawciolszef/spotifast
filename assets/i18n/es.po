@@ -4377,6 +4377,11 @@ msgstr "Muy alta"
 msgid "Lossless"
 msgstr "Sin pérdida"
 
+#. Translators: Shown as the song title while Spotify DJ talks between songs.
+#: src/app.rs:2689
+msgid "DJ is speaking…"
+msgstr "El DJ está hablando…"
+
 #~ msgid "Otherwise it installs the next time Spotifast starts."
 #~ msgstr "Si no, se instalará la próxima vez que se inicie Spotifast."
 

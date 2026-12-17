@@ -457,9 +457,26 @@ fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<Playback
     } else {
         advanced
     };
+    let raw_item = &state["item"];
+    let item = item(raw_item).or_else(|| {
+        // Spotify DJ talking: an item that is neither song nor episode.
+        let from_dj = context["uri"].as_str() == Some(crate::dj::CONTEXT_URI);
+        (from_dj && raw_item.is_object()).then(|| {
+            log::info!(
+                "dj: speaking (soloist entity {:?}, {:?})",
+                raw_item["entity_type"].as_str(),
+                raw_item["uri"].as_str()
+            );
+            let duration = raw_item["decorations"]["playback"]["duration_ms"]
+                .as_u64()
+                .and_then(|ms| u32::try_from(ms).ok())
+                .unwrap_or(0);
+            crate::dj::narration(duration, images(raw_item))
+        })
+    });
     Ok(PlaybackState {
         device: Some(device),
-        item: item(&state["item"]),
+        item,
         is_playing: active && state["status"] == "playing",
         progress_ms: Some(heard.min(u32::MAX as u64) as u32),
         context: context["uri"]

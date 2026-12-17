@@ -4343,6 +4343,11 @@ msgstr "最高音質"
 msgid "Lossless"
 msgstr "ロスレス"
 
+#. Translators: Shown as the song title while Spotify DJ talks between songs.
+#: src/app.rs:2689
+msgid "DJ is speaking…"
+msgstr "DJが話しています…"
+
 #~ msgid "Otherwise it installs the next time Spotifast starts."
 #~ msgstr ""
 #~ "今再起動しない場合は、次に Spotifast を起動したときにインストールされま"

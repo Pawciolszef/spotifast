@@ -458,6 +458,36 @@ pub fn lyrics(ui: &Ui, id: Id) {
     });
 }
 
+/// A lyrics view that scrolls itself instead of through a ScrollArea, at
+/// `offset` of `max`. It takes part in autoscroll as a lyrics scroll area
+/// does. Returns where the gesture moved it, the frame after it did.
+pub fn lyrics_view(ui: &Ui, rect: Rect, id: Id, offset: f32, max: f32) -> Option<f32> {
+    let pending = ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<Vec2>(pending_offset_id(id)));
+    let enabled = ui.ctx().data_mut(|data| {
+        data.get_temp_mut_or_default::<Observations>(Id::unique(FRAME_ID))
+            .enabled
+    });
+    if enabled {
+        let area = Area {
+            kind: Kind::Lyrics,
+            id,
+            layer: ui.layer_id(),
+            rect: rect.intersect(ui.clip_rect()),
+            max: egui::vec2(0.0, max.max(0.0)),
+            input: Input::read(ui.ctx()),
+            offset: egui::vec2(0.0, offset.clamp(0.0, max.max(0.0))),
+        };
+        ui.ctx().data_mut(|data| {
+            data.get_temp_mut_or_default::<Observations>(Id::unique(FRAME_ID))
+                .areas
+                .push(area)
+        });
+    }
+    pending.map(|offset| offset.y)
+}
+
 /// The skinned playlist scrolls in whole rows instead of using ScrollArea.
 /// It still participates in the same ownership and cancellation rules.
 pub fn playlist(ui: &mut Ui, rect: Rect, offset: usize, maximum: usize, row_points: f32) {

@@ -4163,3 +4163,8 @@ msgstr ""
 #: src/ui/soloist.rs:1006
 msgid "Lossless"
 msgstr ""
+
+#. Translators: Shown as the song title while Spotify DJ talks between songs.
+#: src/app.rs:2689
+msgid "DJ is speaking…"
+msgstr ""

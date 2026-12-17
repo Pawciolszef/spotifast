@@ -730,11 +730,16 @@ impl ApiClient {
     }
 
     pub async fn playback_state(&self) -> Result<Option<PlaybackState>> {
-        self.get_optional(
-            "/me/player",
-            &[("additional_types", "track,episode".to_string())],
-        )
-        .await
+        let mut state: Option<PlaybackState> = self
+            .get_optional(
+                "/me/player",
+                &[("additional_types", "track,episode".to_string())],
+            )
+            .await?;
+        if let Some(state) = &mut state {
+            crate::dj::mark_speaking(state);
+        }
+        Ok(state)
     }
 
     pub async fn queue(&self) -> Result<Queue> {

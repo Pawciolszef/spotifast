@@ -1128,6 +1128,8 @@ pub enum Dialog {
         duplicate_uris: Vec<String>,
     },
     Shortcuts,
+    /// The connected stats.fm profile, or the way to connect one.
+    StatsFm,
     /// The signed-in account is not Premium, so nothing will play.
     PremiumNeeded,
     /// Introduce personal Spotify apps to eligible listeners once.
@@ -1394,6 +1396,21 @@ pub enum Action {
     /// Show or hide what friends are listening to, in the right panel.
     ToggleFriendsPanel,
     SetLyricsFullscreen(bool),
+    /// Fill the window with the lyrics view, leaving the window as it is.
+    ExpandLyrics,
+    /// Take the lyrics view shown in the window to the whole screen.
+    LyricsToScreen,
+    /// Show the whole queue in the right panel, or go back to what is
+    /// playing.
+    ShowFullQueue(bool),
+    /// Open the stats.fm window.
+    OpenStatsFm,
+    /// Connect the stats.fm profile named in this text.
+    ConnectStatsFm(String),
+    DisconnectStatsFm,
+    SetStatsFmRange(crate::statsfm::Range),
+    /// Ask stats.fm how often the playing song was played.
+    LoadStatsFmTrack,
     LyricsLineShown(Option<usize>),
     FollowLyrics,
     PauseLyricsFollow,
@@ -1420,6 +1437,8 @@ pub enum Action {
         sort: crate::settings::LibrarySort,
     },
     SetLibraryGrid(bool),
+    /// Narrow the library sidebar to a column of covers, or widen it back.
+    SetSidebarRail(bool),
     ToggleLibraryFolder(String),
     ArrangeLibrary {
         pinned: Vec<String>,

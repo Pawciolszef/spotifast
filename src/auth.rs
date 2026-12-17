@@ -191,7 +191,7 @@ pub fn begin(grant: Grant) -> Flow {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TokenResponse {
     pub access_token: String,
     #[serde(default)]
@@ -200,6 +200,22 @@ pub struct TokenResponse {
     pub expires_in: Option<u64>,
     #[serde(default)]
     pub scope: Option<String>,
+}
+
+/// Written by hand so a `{:?}` in a log or an error can never carry the
+/// tokens themselves, only whether they are there.
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("TokenResponse")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 /// Reserve the callback port before offering or opening browser sign-in.
@@ -675,6 +691,20 @@ mod tests {
         assert!(
             parse_request_line("GET /login?error=access_denied&state=s1 HTTP/1.1", "s1").is_err()
         );
+    }
+
+    #[test]
+    fn a_token_response_never_prints_its_tokens() {
+        let response = TokenResponse {
+            access_token: "dummy-access-secret".into(),
+            refresh_token: Some("dummy-refresh-secret".into()),
+            expires_in: Some(3600),
+            scope: Some("streaming".into()),
+        };
+        let printed = format!("{response:?} {response:#?}");
+        assert!(!printed.contains("dummy-access-secret"), "{printed}");
+        assert!(!printed.contains("dummy-refresh-secret"), "{printed}");
+        assert!(printed.contains("streaming") && printed.contains("3600"));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! and length, so it has no cover or lyrics for one. Spotifast plays the
 //! file itself from the local files folder, so it reads them from the file:
 //! the picture in its ID3 `APIC` frame or FLAC `PICTURE` block, and the
-//! words in a `.lrc` file beside it or its ID3 `USLT` frame or Vorbis
+//! words in a `.ttml` or `.lrc` file beside it or its ID3 `USLT` frame or Vorbis
 //! `LYRICS` comment (#1001). Every read here waits for the disk, so it runs
 //! off the UI thread.
 
@@ -94,9 +94,18 @@ pub fn picture(path: &Path) -> Option<Vec<u8>> {
     embedded(path).picture
 }
 
-/// The words for the local file at `path`: a `.lrc` file of the same name
-/// beside it first, then the lyrics in its tags.
+/// The words for the local file at `path`: a `.ttml` file of the same name
+/// beside it first, which can time each word, then a `.lrc` file, then the
+/// lyrics in its tags.
 pub fn lyrics(path: &Path) -> Option<crate::lyrics::Lyrics> {
+    let ttml = path.with_extension("ttml");
+    if let Ok(metadata) = std::fs::metadata(&ttml)
+        && metadata.len() <= crate::lyrics::ttml::MAX_BYTES as u64
+        && let Ok(text) = std::fs::read_to_string(&ttml)
+        && let Some(found) = crate::lyrics::ttml::parse(&text)
+    {
+        return Some(found);
+    }
     let sidecar = path.with_extension("lrc");
     if let Ok(bytes) = std::fs::read(&sidecar) {
         // A `.lrc` file saved on Windows often starts with a byte order
@@ -231,6 +240,17 @@ pub(crate) mod tests {
         let sidecar = lyrics(&song).unwrap();
         assert_eq!(sidecar.lines[0].text, "Sidecar line");
         assert_eq!(sidecar.lines[0].at_ms, Some(2_500));
+
+        // A `.ttml` beside it can time every word, so it comes before both.
+        std::fs::write(
+            dir.join("song.ttml"),
+            r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="3s" end="4s"><span begin="3s" end="3.5s">Word</span> <span begin="3.5s" end="4s">timed</span></p></div></body></tt>"#,
+        )
+        .unwrap();
+        let ttml = lyrics(&song).unwrap();
+        assert!(ttml.has_words());
+        assert_eq!(ttml.lines[0].text, "Word timed");
+        assert_eq!(ttml.lines[0].words[1].start_ms, 3_500);
 
         let plain = dir.join("plain.mp3");
         std::fs::write(&plain, mp3_with(&[uslt(3, "First\nSecond")])).unwrap();

@@ -153,6 +153,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                     });
                 }
+                Dialog::StatsFm => statsfm(app, ui),
                 Dialog::Shortcuts => {
                     theme::text(ui, gettext(locale, "Keyboard shortcuts"), theme::bold(20.0), palette.text);
                     ui.add_space(12.0);
@@ -341,6 +342,357 @@ fn text_field(
         response.request_focus();
     }
     response
+}
+
+/// A count with its thousands apart: 193 887.
+pub(crate) fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push('\u{202f}');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The stats.fm window: the way to connect a profile, then its statistics.
+fn statsfm(app: &mut App, ui: &mut egui::Ui) {
+    use crate::statsfm::Range;
+    use theme::Icon;
+    let palette = app.palette;
+    let locale = app.locale;
+    ui.horizontal(|ui| {
+        theme::icon(ui, Icon::TrendingUp, 22.0, palette.accent);
+        theme::text(ui, "stats.fm", theme::bold(20.0), palette.text);
+    });
+    ui.add_space(12.0);
+    let error = app.statsfm.error.clone();
+    let connecting = app.statsfm.connecting;
+    if app.settings.statsfm_user.is_none() {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(gettext(
+                    locale,
+                    "Connect your stats.fm profile to see your listening statistics in Spotifast. stats.fm lets other apps read what a profile shows publicly, so no password is needed.",
+                ))
+                .font(theme::regular(14.0))
+                .color(palette.secondary),
+            )
+            .wrap(),
+        );
+        ui.add_space(14.0);
+        theme::text(
+            ui,
+            gettext(locale, "Profile name or link"),
+            theme::medium(13.0),
+            palette.secondary,
+        );
+        let id = egui::Id::unique("statsfm-input");
+        let mut input = ui
+            .data(|data| data.get_temp::<String>(id))
+            .unwrap_or_default();
+        let field = text_field(
+            ui,
+            &palette,
+            locale,
+            "statsfm-input",
+            &mut input,
+            "stats.fm/yourname",
+            true,
+        );
+        let submit = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        ui.data_mut(|data| data.insert_temp(id, input.clone()));
+        if let Some(error) = &error {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                theme::icon(ui, Icon::CircleAlert, 14.0, palette.danger);
+                theme::text(ui, error, theme::regular(13.0), palette.danger);
+            });
+        }
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(gettext(
+                    locale,
+                    "In stats.fm, under Settings > Privacy, keep your top lists and streams public.",
+                ))
+                .font(theme::regular(12.0))
+                .color(palette.secondary),
+            )
+            .wrap(),
+        );
+        ui.add_space(20.0);
+        buttons(ui, |ui| {
+            if connecting {
+                theme::spinner(ui, 18.0, palette.accent);
+            } else if (theme::pill_button(ui, &palette, &gettext(locale, "Connect"), true)
+                .clicked()
+                || submit)
+                && !input.trim().is_empty()
+            {
+                app.actions.push(Action::ConnectStatsFm(input.clone()));
+            }
+            if theme::pill_button(ui, &palette, &gettext(locale, "Cancel"), false).clicked() {
+                app.actions.push(Action::CloseDialog);
+            }
+        });
+        return;
+    }
+    // The connected profile.
+    match app.statsfm.user.clone() {
+        Some(user) => {
+            ui.horizontal(|ui| {
+                super::widgets::cover(ui, &palette, user.image.as_deref(), 52.0, 26.0, Icon::User);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        theme::text(ui, &user.display_name, theme::bold(17.0), palette.text);
+                        if user.is_plus {
+                            let badge = egui::RichText::new("PLUS")
+                                .font(theme::bold(10.0))
+                                .color(palette.on_accent);
+                            Frame::new()
+                                .fill(palette.accent)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(5, 1))
+                                .show(ui, |ui| ui.label(badge));
+                        }
+                    });
+                    if theme::link(
+                        ui,
+                        gettext(locale, "Open on stats.fm"),
+                        theme::regular(13.0),
+                        palette.secondary,
+                    )
+                    .clicked()
+                    {
+                        app.actions.push(Action::OpenLink(user.url()));
+                    }
+                });
+            });
+        }
+        None if connecting => {
+            ui.horizontal(|ui| {
+                theme::spinner(ui, 18.0, palette.accent);
+                theme::text(
+                    ui,
+                    gettext(locale, "Loading…"),
+                    theme::regular(14.0),
+                    palette.secondary,
+                );
+            });
+        }
+        None => {
+            if let Some(error) = &error {
+                ui.horizontal(|ui| {
+                    theme::icon(ui, Icon::CircleAlert, 14.0, palette.danger);
+                    theme::text(ui, error, theme::regular(13.0), palette.danger);
+                });
+            }
+            if theme::pill_button(ui, &palette, &gettext(locale, "Try again"), false).clicked() {
+                app.actions.push(Action::OpenStatsFm);
+            }
+        }
+    }
+    ui.add_space(14.0);
+    let picked = super::widgets::chips(
+        ui,
+        &palette,
+        &[
+            (Range::Weeks, &gettext(locale, "4 weeks")),
+            (Range::Months, &gettext(locale, "6 months")),
+            (Range::Lifetime, &gettext(locale, "Lifetime")),
+        ],
+        app.statsfm.range,
+    );
+    if let Some(range) = picked {
+        app.actions.push(Action::SetStatsFmRange(range));
+    }
+    ui.add_space(12.0);
+    let room = (ui.ctx().content_rect().height() * 0.5).max(220.0);
+    egui::ScrollArea::vertical()
+        .id_salt("statsfm-profile")
+        .max_height(room)
+        .auto_shrink([false, true])
+        .show(ui, |ui| match &app.statsfm.profile {
+            crate::model::Loadable::Loaded(profile) => {
+                let profile = profile.clone();
+                statsfm_profile(ui, &palette, locale, &profile);
+            }
+            crate::model::Loadable::Failed(error) => {
+                ui.horizontal(|ui| {
+                    theme::icon(ui, Icon::CircleAlert, 14.0, palette.danger);
+                    theme::text(ui, error, theme::regular(13.0), palette.secondary);
+                });
+            }
+            _ => {
+                if app.statsfm.user.is_some() {
+                    super::widgets::loading_row(ui, &palette, locale);
+                }
+            }
+        });
+    ui.add_space(18.0);
+    buttons(ui, |ui| {
+        if theme::pill_button(ui, &palette, &gettext(locale, "Done"), true).clicked() {
+            app.actions.push(Action::CloseDialog);
+        }
+        if theme::pill_button(ui, &palette, &gettext(locale, "Disconnect"), false).clicked() {
+            app.actions.push(Action::DisconnectStatsFm);
+        }
+    });
+}
+
+fn statsfm_profile(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    locale: Locale,
+    profile: &crate::statsfm::Profile,
+) {
+    use theme::Icon;
+    if let Some(totals) = profile.totals {
+        let tiles = [
+            (gettext(locale, "Streams"), grouped(totals.streams)),
+            (
+                gettext(locale, "Minutes"),
+                grouped(totals.duration_ms / 60_000),
+            ),
+            (gettext(locale, "Songs"), grouped(totals.tracks)),
+            (gettext(locale, "Artists"), grouped(totals.artists)),
+        ];
+        let gap = 8.0;
+        let width = (ui.available_width() - gap * 3.0) / 4.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (label, value) in tiles {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(width, 58.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 8.0, palette.surface);
+                ui.painter().text(
+                    rect.left_top() + egui::vec2(10.0, 9.0),
+                    egui::Align2::LEFT_TOP,
+                    value,
+                    theme::bold(17.0),
+                    palette.text,
+                );
+                ui.painter().text(
+                    rect.left_bottom() + egui::vec2(10.0, -9.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    label,
+                    theme::regular(12.0),
+                    palette.secondary,
+                );
+            }
+        });
+        ui.add_space(16.0);
+    }
+    let row = |ui: &mut egui::Ui,
+               place: usize,
+               image: Option<&str>,
+               round: bool,
+               title: &str,
+               detail: &str,
+               streams: u64| {
+        ui.horizontal(|ui| {
+            ui.set_min_height(44.0);
+            ui.add_sized(
+                egui::vec2(18.0, 40.0),
+                egui::Label::new(
+                    egui::RichText::new(place.to_string())
+                        .font(theme::medium(13.0))
+                        .color(palette.secondary),
+                ),
+            );
+            let fallback = if round { Icon::User } else { Icon::Music };
+            super::widgets::cover(
+                ui,
+                palette,
+                image,
+                40.0,
+                if round { 20.0 } else { 4.0 },
+                fallback,
+            );
+            ui.add_space(4.0);
+            let plays = ngettext(locale, "{count} stream", "{count} streams", streams as u32)
+                .replace("{count}", &grouped(streams));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                theme::text(ui, plays, theme::regular(12.0), palette.secondary);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.add_space(3.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title)
+                                .font(theme::medium(14.0))
+                                .color(palette.text),
+                        )
+                        .truncate(),
+                    );
+                    if !detail.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(detail)
+                                    .font(theme::regular(12.0))
+                                    .color(palette.secondary),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+            });
+        });
+    };
+    if !profile.tracks.is_empty() {
+        theme::text(
+            ui,
+            gettext(locale, "Top songs"),
+            theme::bold(15.0),
+            palette.text,
+        );
+        ui.add_space(4.0);
+        for (index, track) in profile.tracks.iter().enumerate() {
+            row(
+                ui,
+                index + 1,
+                track.image.as_deref(),
+                false,
+                &track.name,
+                &track.artists,
+                track.streams,
+            );
+        }
+        ui.add_space(12.0);
+    }
+    if !profile.artists.is_empty() {
+        theme::text(
+            ui,
+            gettext(locale, "Top artists"),
+            theme::bold(15.0),
+            palette.text,
+        );
+        ui.add_space(4.0);
+        for (index, artist) in profile.artists.iter().enumerate() {
+            row(
+                ui,
+                index + 1,
+                artist.image.as_deref(),
+                true,
+                &artist.name,
+                "",
+                artist.streams,
+            );
+        }
+    }
+    if profile.totals.is_none() && profile.tracks.is_empty() && profile.artists.is_empty() {
+        theme::text(
+            ui,
+            gettext(locale, "This profile shows no statistics publicly."),
+            theme::regular(13.0),
+            palette.secondary,
+        );
+    }
 }
 
 fn create_playlist(app: &mut App, ui: &mut egui::Ui) {

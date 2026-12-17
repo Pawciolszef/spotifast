@@ -132,6 +132,10 @@ harfrust = "0.12"
 # URLs: Spotify's CDN sometimes serves the same cover as WebP, and without
 # this every size of it fails to decode and the placeholder is drawn.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "webp", "gif"] }
+# Reading TTML lyrics, each word timed (src/lyrics/ttml.rs). The XML parser
+# usvg already compiles for the SVG icons through egui_extras, at the same
+# version, so it adds no code to the build. It refuses a DTD by default.
+roxmltree = "0.20"
 # Inflating the zip a Winamp skin comes as (src/skin/zip.rs). Already
 # compiled for reqwest's gzip support, so this adds no code to the build.
 flate2 = "1"

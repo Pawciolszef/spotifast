@@ -290,8 +290,12 @@ song whose audio does not arrive is skipped as before.
   while the saved rows remain visible. Manual refresh starts immediately.
   Like and Unlike are kept over lagging reads until Spotify confirms them.
 - Spotifast has no telemetry, analytics, or hosted service. When the lyrics
-  panel is open and neither Spotify nor a local file has lyrics, it sends
-  the track's artist, title, album, and length to
+  panel is open for a Spotify track, it asks
+  raw.githubusercontent.com for that track's file in the
+  [AMLL TTML database](https://github.com/amll-dev/amll-ttml-db), which
+  names only the Spotify track ID. When that has none and Spotify's lyrics
+  are timed by the line, or Spotify and a local file have no lyrics, it
+  sends the track's artist, title, album, and length to
   [lrclib.net](https://lrclib.net). It also checks
   api.github.com once a day for updates. You can turn off automatic checks in
   Settings, or request one there at any time. On macOS, **Check for Updates**

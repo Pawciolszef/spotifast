@@ -2901,18 +2901,52 @@ pub fn card(
     let mut play = false;
     if ui.is_rect_visible(rect) {
         let hovered = ui.rect_contains_pointer(rect);
-        if hovered {
+        // The card eases into its hover look: the background fades in, the
+        // cover lifts and grows a little, and the play button rises in.
+        let instant = crate::motion::instant(ui.ctx());
+        let ease = |key: &str, on: bool, seconds: f32| {
+            ui.ctx().animate_bool_with_time_and_easing(
+                response.id.with(key),
+                on,
+                if instant { 0.0 } else { seconds },
+                egui::emath::easing::cubic_out,
+            )
+        };
+        let lift = ease("hover", hovered, 0.22);
+        let pressed = ease("press", response.is_pointer_button_down_on(), 0.1);
+        if lift > 0.0 {
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(theme::RADIUS),
                 palette
                     .surface_hover
-                    .gamma_multiply(if palette.dark { 0.8 } else { 1.0 }),
+                    .gamma_multiply(if palette.dark { 0.8 } else { 1.0 } * lift),
             );
         }
-        let image_rect = Rect::from_min_size(rect.min + vec2(PAD, PAD), Vec2::splat(image_size));
-        let radius = if circular { image_size / 2.0 } else { 6.0 };
+        let rest_rect = Rect::from_min_size(rect.min + vec2(PAD, PAD), Vec2::splat(image_size));
+        let grow = 1.0 + 0.035 * lift - 0.03 * pressed;
+        let image_rect = Rect::from_center_size(
+            rest_rect.center() - vec2(0.0, 3.0 * lift),
+            rest_rect.size() * grow,
+        );
+        let radius = if circular {
+            image_rect.width() / 2.0
+        } else {
+            6.0
+        };
         paint_shadow(ui, &palette, image_rect, radius);
+        if lift > 0.0 {
+            let shadow = egui::epaint::Shadow {
+                offset: [0, 14],
+                blur: 32,
+                spread: 0,
+                color: Color32::from_black_alpha(
+                    ((if palette.dark { 110.0 } else { 55.0 }) * lift) as u8,
+                ),
+            };
+            ui.painter()
+                .add(shadow.as_shape(image_rect, CornerRadius::same(radius.min(255.0) as u8)));
+        }
         paint_cover(
             ui,
             &palette,
@@ -2925,7 +2959,7 @@ pub fn card(
         let text_left = rect.left() + PAD;
         let title_galley = ellipsized(ui, title, title_font, palette.text, text_width, 1);
         let title_rect = Rect::from_min_size(
-            pos2(text_left, image_rect.bottom() + TITLE_GAP),
+            pos2(text_left, rest_rect.bottom() + TITLE_GAP),
             vec2(text_width, title_row),
         );
         let title_pos = match title_galley.job.halign {
@@ -2954,9 +2988,12 @@ pub fn card(
         ui.painter()
             .galley(subtitle_pos, subtitle_galley, palette.secondary);
 
-        if playable && hovered {
+        if playable && (hovered || lift > 0.0) {
             let button_rect = Rect::from_center_size(
-                pos2(image_rect.right() - 26.0, image_rect.bottom() - 26.0),
+                pos2(
+                    image_rect.right() - 26.0,
+                    image_rect.bottom() - 26.0 + 10.0 * (1.0 - lift),
+                ),
                 Vec2::splat(44.0),
             );
             let mut child = ui.new_child(
@@ -2964,6 +3001,7 @@ pub fn card(
                     .max_rect(button_rect)
                     .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
             );
+            child.multiply_opacity(lift);
             play = theme::circle_button(
                 &mut child,
                 if playing {

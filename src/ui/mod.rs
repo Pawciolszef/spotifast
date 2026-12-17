@@ -24,6 +24,7 @@ pub mod show;
 pub mod sidebar;
 pub mod skin_cards;
 mod soloist;
+mod spicy;
 pub mod topbar;
 mod update;
 pub mod widgets;
@@ -96,20 +97,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.lyrics_fullscreen.is_some() {
         lyrics::fullscreen(app, ui);
     } else {
-        if app.settings.sidebar_visible {
-            sidebar::show(app, ui);
-        }
-        if app.show_queue_panel {
-            queue::side_panel(app, ui);
-        }
-        if app.show_lyrics_panel {
-            lyrics::side_panel(app, ui);
-        }
-        if app.show_friends_panel {
-            friends::side_panel(app, ui);
-        }
+        hand_over_right_panel(app, ui);
+        // Each panel is drawn even while hidden, so it can slide in and out.
+        sidebar::show_sliding(app, ui);
+        queue::side_panel_sliding(app, ui);
+        lyrics::side_panel_sliding(app, ui);
+        friends::side_panel_sliding(app, ui);
         central(app, ui);
     }
+    fullscreen_transition(app, ctx);
     keep_room_for_panels(app, ctx);
     devices::popup(app, ctx);
     dialogs::show(app, ctx);
@@ -134,6 +130,148 @@ fn main_min_width(page: f32, sidebar: bool, right_panel: bool) -> f32 {
 
 /// The sidebar's narrowest width.
 pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 210.0;
+
+/// The panels that share the right edge, one at a time.
+const RIGHT_PANELS: [&str; 3] = ["queue-panel", "lyrics-panel", "friends-panel"];
+
+/// The id egui animates the panel `id` shown in `ui` by: since egui 0.37 a
+/// panel's id comes from its parent `Ui`.
+fn panel_animation(ui: &egui::Ui, id: &str) -> Id {
+    ui.make_persistent_id(id).with("animation")
+}
+
+/// Whether the panel `id` shown in `ui` has finished sliding to `shown`.
+pub(crate) fn panel_settled(ui: &egui::Ui, id: &str, shown: bool) -> bool {
+    let expansion = ui
+        .ctx()
+        .animate_bool_responsive(panel_animation(ui, id), shown);
+    expansion >= 1.0 || expansion <= 0.0
+}
+
+/// Swapping one right panel for another swaps their contents in place, as
+/// the page keeps its width; only opening or closing the edge slides.
+fn hand_over_right_panel(app: &App, ui: &egui::Ui) {
+    let ctx = ui.ctx();
+    let shown = [
+        app.show_queue_panel,
+        app.show_lyrics_panel,
+        app.show_friends_panel,
+    ];
+    let open = RIGHT_PANELS
+        .iter()
+        .zip(shown)
+        .find_map(|(id, shown)| shown.then_some(*id));
+    if crate::motion::instant(ctx) {
+        for (id, shown) in RIGHT_PANELS.iter().zip(shown) {
+            ctx.animate_bool_with_time(panel_animation(ui, id), shown, 0.0);
+        }
+        ctx.animate_bool_with_time(
+            panel_animation(ui, "sidebar"),
+            app.settings.sidebar_visible,
+            0.0,
+        );
+        return;
+    }
+    let last_id = Id::unique("right-panel-open");
+    let last = ctx.data(|data| data.get_temp::<&'static str>(last_id));
+    if let Some(open) = open {
+        for id in RIGHT_PANELS {
+            if id != open {
+                ctx.animate_bool_with_time(panel_animation(ui, id), false, 0.0);
+            } else if last.is_some_and(|last| last != open) {
+                ctx.animate_bool_with_time(panel_animation(ui, id), true, 0.0);
+            }
+        }
+    }
+    ctx.data_mut(|data| match open {
+        Some(open) => {
+            data.insert_temp(last_id, open);
+        }
+        None => data.remove::<&'static str>(last_id),
+    });
+}
+
+/// How long new contents take to come in where others were.
+const ARRIVAL_SECONDS: f64 = 0.32;
+
+/// How far contents `key` have come in at `slot`, 0 to 1, eased: the
+/// moment a slot shows other contents than it last did, they start again
+/// from nothing.
+fn arrival(ui: &egui::Ui, slot: &str, key: u64) -> f32 {
+    let ctx = ui.ctx();
+    if crate::motion::instant(ctx) {
+        return 1.0;
+    }
+    let id = Id::unique("arrival").with(slot);
+    let now = ctx.input(|input| input.time);
+    let start = match ctx.data(|data| data.get_temp::<(u64, f64)>(id)) {
+        Some((last, start)) if last == key => start,
+        Some(_) => now,
+        None => now - ARRIVAL_SECONDS,
+    };
+    ctx.data_mut(|data| data.insert_temp(id, (key, start)));
+    let t = ((now - start) / ARRIVAL_SECONDS).clamp(0.0, 1.0) as f32;
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    egui::emath::easing::cubic_out(t)
+}
+
+/// Draws `contents` at `slot`, fading and sliding in from the right when
+/// they take the place of others: one right panel for another, or one view
+/// of a panel for the next.
+pub(crate) fn arriving<R>(
+    ui: &mut egui::Ui,
+    slot: &str,
+    key: u64,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let t = arrival(ui, slot, key);
+    if t >= 1.0 {
+        return contents(ui);
+    }
+    let rect = ui.max_rect().translate(vec2((1.0 - t) * 28.0, 0.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.multiply_opacity(t);
+        contents(ui)
+    })
+    .inner
+}
+
+/// How long the lyrics take to come into the window or go from it.
+const FULLSCREEN_FADE_SECONDS: f64 = 0.4;
+
+/// Softens the lyrics filling the window, or giving it back: what was shown
+/// before fades away over what is shown now.
+fn fullscreen_transition(app: &App, ctx: &Context) {
+    let open = app.lyrics_fullscreen.is_some();
+    let id = Id::unique("lyrics-fullscreen-transition");
+    let now = ctx.input(|input| input.time);
+    let start = match ctx.data(|data| data.get_temp::<(bool, f64)>(id)) {
+        Some((was, start)) if was == open => start,
+        Some(_) => now,
+        None => now - FULLSCREEN_FADE_SECONDS,
+    };
+    ctx.data_mut(|data| data.insert_temp(id, (open, start)));
+    if crate::motion::instant(ctx) {
+        return;
+    }
+    let t = ((now - start) / FULLSCREEN_FADE_SECONDS) as f32;
+    if t >= 1.0 {
+        return;
+    }
+    ctx.request_repaint();
+    let left = 1.0 - egui::emath::easing::cubic_out(t.clamp(0.0, 1.0));
+    // Going in, the page fades into the lyrics; coming back, the lyrics'
+    // dark fades into the page.
+    let before = if open {
+        app.palette.window
+    } else {
+        theme::Palette::dark().window
+    };
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, id))
+        .rect_filled(ctx.content_rect(), 0.0, before.gamma_multiply(left));
+}
 
 /// Raise the window's minimum width while the Queue or Lyrics panel is open,
 /// so even at its narrowest the page beside the panels keeps the room its
@@ -363,6 +501,8 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
             if let Some((_, offset)) = app.restore_scroll.take().filter(|(at, _)| *at == page_key) {
                 area = area.vertical_scroll_offset(offset);
             }
+            let entrance = page_entrance(ui, &page_key);
+            ui.multiply_opacity(entrance);
             let scroll = crate::autoscroll::show(
                 ui,
                 ("page", &page_key),
@@ -378,6 +518,9 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                         })
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
+                            if entrance < 1.0 {
+                                ui.add_space(PAGE_ENTRANCE_RISE * (1.0 - entrance));
+                            }
                             match page {
                                 Page::Home => home::show(app, ui),
                                 Page::TopSongs => collection::top_songs(app, ui),
@@ -411,6 +554,36 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                 palette.dark,
             );
         });
+}
+
+/// How far below its place a page starts as it fades in.
+const PAGE_ENTRANCE_RISE: f32 = 18.0;
+/// How long a page takes to fade and rise into place.
+const PAGE_ENTRANCE_SECONDS: f32 = 0.32;
+
+/// How far into its entrance the page `key` is, eased from 0 to 1: a page
+/// that was just opened fades in and rises into place, so moving between
+/// pages glides instead of cutting.
+fn page_entrance(ui: &egui::Ui, key: &str) -> f32 {
+    let ctx = ui.ctx();
+    if crate::motion::instant(ctx) {
+        return 1.0;
+    }
+    let seconds = PAGE_ENTRANCE_SECONDS;
+    let id = Id::unique("page-entrance");
+    let now = ctx.input(|input| input.time);
+    let start = ctx.data_mut(|data| {
+        let entry = data.get_temp_mut_or_insert_with(id, || (key.to_owned(), now));
+        if entry.0 != key {
+            *entry = (key.to_owned(), now);
+        }
+        entry.1
+    });
+    let t = (((now - start) as f32) / seconds).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    egui::emath::easing::cubic_out(t)
 }
 
 /// Where the "Why?" link of the slow-app banner leads.

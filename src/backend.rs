@@ -911,6 +911,8 @@ pub enum Command {
     },
     /// The words of a track, from LRCLIB.
     Lyrics(Box<LyricsRequest>),
+    /// A stats.fm profile's statistics.
+    StatsFm(StatsFmRequest),
     /// The account's playlist tree, folders and all, from the session.
     Rootlist,
     /// Internal: a rootlist read completed for this signed-in session.
@@ -1028,6 +1030,23 @@ pub enum Command {
     },
 }
 
+/// What to ask stats.fm.
+#[derive(Clone, Debug)]
+pub enum StatsFmRequest {
+    /// The profile a name names.
+    User(String),
+    Profile {
+        id: String,
+        range: crate::statsfm::Range,
+    },
+    Track {
+        id: String,
+        uri: String,
+        title: String,
+        artist: String,
+    },
+}
+
 pub struct LyricsRequest {
     /// The track the answer is for, so a stale one is ignored.
     pub uri: String,
@@ -1129,6 +1148,19 @@ pub enum Event {
     Lyrics {
         uri: String,
         result: Result<Option<crate::lyrics::Lyrics>, String>,
+    },
+    /// The stats.fm profile a name named.
+    StatsFmUser(Result<crate::statsfm::User, String>),
+    /// A stats.fm profile's statistics for one range.
+    StatsFmProfile {
+        id: String,
+        range: crate::statsfm::Range,
+        result: Result<crate::statsfm::Profile, String>,
+    },
+    /// How often the stats.fm profile played one song.
+    StatsFmTrack {
+        uri: String,
+        result: Result<Option<crate::statsfm::TrackStats>, String>,
     },
     /// The account's playlist tree, folders and all, and which of its
     /// playlists take songs from this account.
@@ -2852,6 +2884,7 @@ impl Worker {
                     });
                 }
                 Command::Lyrics(request) => self.fetch_lyrics(*request),
+                Command::StatsFm(request) => self.fetch_statsfm(request),
                 Command::Rootlist => self.fetch_rootlist(),
                 Command::RootlistFinished { generation, result } => {
                     self.on_rootlist_finished(generation, result);
@@ -4954,6 +4987,42 @@ impl Worker {
         self.start_album_type_lookup();
     }
 
+    fn fetch_statsfm(&self, request: StatsFmRequest) {
+        let http = self.http.client();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let event = match request {
+                StatsFmRequest::User(name) => Event::StatsFmUser(match &http {
+                    Ok(http) => crate::statsfm::user(http, &name).await,
+                    Err(error) => Err(error.clone()),
+                }),
+                StatsFmRequest::Profile { id, range } => Event::StatsFmProfile {
+                    result: match &http {
+                        Ok(http) => crate::statsfm::profile(http, &id, range).await,
+                        Err(error) => Err(error.clone()),
+                    },
+                    id,
+                    range,
+                },
+                StatsFmRequest::Track {
+                    id,
+                    uri,
+                    title,
+                    artist,
+                } => Event::StatsFmTrack {
+                    result: match &http {
+                        Ok(http) => crate::statsfm::track(http, &id, &uri, &title, &artist).await,
+                        Err(error) => Err(error.clone()),
+                    },
+                    uri,
+                },
+            };
+            let _ = events.send(event);
+            waker.wake();
+        });
+    }
+
     fn fetch_lyrics(&self, request: LyricsRequest) {
         let http = self.http.client();
         let events = self.events.clone();
@@ -4961,9 +5030,12 @@ impl Worker {
         let cache_dir = self.dirs.lyrics_cache_dir();
         let engine = self.engine.clone();
         tokio::spawn(async move {
-            // A local file's own words go first, then Spotify's: they
-            // follow the recording exactly. Everything else, a signed-out
-            // session included, falls back to LRCLIB.
+            // A local file's own words go first: they follow the recording
+            // exactly. Then words timed one by one, from the TTML database,
+            // then Spotify's, which are timed by the line, upgraded to
+            // LRCLIB's when LRCLIB times the same recording word by word.
+            // Everything else, a signed-out session included, falls back to
+            // LRCLIB.
             let own = match request.local_file {
                 Some(file) => tokio::task::spawn_blocking(move || crate::local_tags::lyrics(&file))
                     .await
@@ -4971,24 +5043,118 @@ impl Worker {
                     .flatten(),
                 None => None,
             };
-            let exact = match own {
-                Some(found) => Some(found),
-                None => spotify_lyrics(engine, &request.uri, &cache_dir).await,
+            if let Some(found) = own {
+                let _ = events.send(Event::Lyrics {
+                    uri: request.uri,
+                    result: Ok(Some(found)),
+                });
+                waker.wake();
+                return;
+            }
+            // Every source is asked at once, and the panel gets the first
+            // good answer as soon as it comes: Spotify's words, timed by the
+            // line, usually answer first, and the words timed one by one
+            // replace them once they arrive. Asked one after another, the
+            // song was a few lines in before anything showed.
+            let uri = request.uri;
+            let send = |result: Result<Option<crate::lyrics::Lyrics>, String>| {
+                let _ = events.send(Event::Lyrics {
+                    uri: uri.clone(),
+                    result,
+                });
+                waker.wake();
             };
-            let result = match exact {
-                Some(found) => Ok(Some(found)),
-                None => match http {
-                    Ok(http) => crate::lyrics::fetch(&http, &cache_dir, &request.query)
+            let database = async {
+                let Ok(http) = &http else {
+                    return None;
+                };
+                let by_id = match crate::lyrics::spotify_track_id(&uri) {
+                    Some(id) => crate::lyrics::fetch_ttml_db(http, &cache_dir, id)
+                        .await
+                        .inspect_err(|error| log::debug!("TTML lyrics unavailable: {error:#}"))
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                if by_id.is_some() {
+                    return by_id;
+                }
+                // Songs the database files under Apple Music, NetEase or QQ
+                // IDs only are found by their title and artist.
+                crate::lyrics::fetch_ttml_db_by_name(http, &cache_dir, &request.query)
+                    .await
+                    .inspect_err(|error| log::debug!("TTML lyrics by name: {error:#}"))
+                    .ok()
+                    .flatten()
+            };
+            // Words timed one by one, from the AMLL TTML database.
+            let ttml = database;
+            let spotify = spotify_lyrics(engine, &uri, &cache_dir);
+            tokio::pin!(ttml, spotify);
+            let mut ttml_answer = None;
+            let mut spotify_answer = None;
+            tokio::select! {
+                biased;
+                found = &mut ttml => ttml_answer = Some(found),
+                found = &mut spotify => spotify_answer = Some(found),
+            }
+            if let Some(Some(found)) = ttml_answer {
+                send(Ok(Some(found)));
+                return;
+            }
+            let spotify_found = match spotify_answer {
+                Some(found) => found,
+                None => spotify.await,
+            };
+            // Shown while the database is still looking.
+            let mut shown = false;
+            if ttml_answer.is_none()
+                && let Some(found) = &spotify_found
+            {
+                send(Ok(Some(found.clone())));
+                shown = true;
+            }
+            let ttml_found = match ttml_answer {
+                Some(found) => found,
+                None => ttml.await,
+            };
+            if let Some(found) = ttml_found {
+                send(Ok(Some(found)));
+                return;
+            }
+            match (spotify_found, &http) {
+                (Some(found), _) if found.has_words() || !found.synced => {
+                    if !shown {
+                        send(Ok(Some(found)));
+                    }
+                }
+                (Some(found), Ok(http)) => {
+                    if !shown {
+                        send(Ok(Some(found)));
+                    }
+                    // LRCLIB times some recordings word by word.
+                    if let Some(words) =
+                        crate::lyrics::fetch_words(http, &cache_dir, &request.query)
+                            .await
+                            .inspect_err(|error| log::debug!("word timings unavailable: {error:#}"))
+                            .ok()
+                            .flatten()
+                    {
+                        send(Ok(Some(words)));
+                    }
+                }
+                (Some(found), Err(_)) => {
+                    if !shown {
+                        send(Ok(Some(found)));
+                    }
+                }
+                (None, Ok(http)) => send(
+                    crate::lyrics::fetch(http, &cache_dir, &request.query)
                         .await
                         .map_err(|error| format!("{error:#}")),
-                    Err(error) => Err(error),
-                },
-            };
-            let _ = events.send(Event::Lyrics {
-                uri: request.uri,
-                result,
-            });
-            waker.wake();
+                ),
+                (None, Err(error)) => send(Err(error.clone())),
+            }
         });
     }
 
@@ -6643,7 +6809,9 @@ async fn spotify_lyrics(
     uri: &str,
     cache_dir: &std::path::Path,
 ) -> Option<crate::lyrics::Lyrics> {
-    let id = uri.strip_prefix("spotify:track:")?;
+    // Only an ID of the right shape names a cache file: a `/` or `..` in a
+    // URI must never reach the path.
+    let id = crate::lyrics::spotify_track_id(uri)?;
     // Answers from before the request named the cover are kept only for what
     // they found: nearly all their "none"s were the request's doing.
     let path = cache_dir.join(format!("spotify-v2-{id}.json"));
@@ -10192,7 +10360,7 @@ mod tests {
     async fn soloist_without_a_playback_login_can_still_use_old_spotify_lyrics() {
         let root =
             std::env::temp_dir().join(format!("spotifast-spotify-lyrics-{}", std::process::id()));
-        let path = root.join("spotify-test.json");
+        let path = root.join("spotify-000000000000000000test.json");
         let found = crate::lyrics::from_text("[00:01.00] A test line");
         crate::lyrics::store(&path, &found);
         let stale = std::time::SystemTime::now() - Duration::from_secs(60 * 60 * 24 * 60);
@@ -10204,7 +10372,7 @@ mod tests {
             .unwrap();
         assert!(crate::lyrics::cached(&path).is_none());
         assert_eq!(
-            spotify_lyrics(None, "spotify:track:test", &root).await,
+            spotify_lyrics(None, "spotify:track:000000000000000000test", &root).await,
             found
         );
         assert!(
@@ -10217,10 +10385,35 @@ mod tests {
                 > Duration::from_secs(60 * 60 * 24 * 30)
         );
         assert!(
-            spotify_lyrics(None, "spotify:track:other", &root)
+            spotify_lyrics(None, "spotify:track:00000000000000000other", &root)
                 .await
                 .is_none()
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A track URI that is not a track ID never names a file: the cache
+    /// beside the lyrics folder stays out of reach.
+    #[tokio::test]
+    async fn a_track_uri_cannot_reach_outside_the_lyrics_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "spotifast-spotify-lyrics-escape-{}",
+            std::process::id()
+        ));
+        let cache = root.join("lyrics");
+        std::fs::create_dir_all(&cache).unwrap();
+        let found = crate::lyrics::from_text("[00:01.00] Outside");
+        crate::lyrics::store(&root.join("spotify-v2-x.json"), &found);
+        // Windows resolves `..` in the text of a path, so on it these name
+        // the file above the cache even though `spotify-v2-` is no folder.
+        for uri in [
+            "spotify:track:/../../spotify-v2-x",
+            "spotify:track:\\..\\..\\spotify-v2-x",
+            "spotify:track:0000000000000000000000/..",
+            "spotify:track:",
+        ] {
+            assert!(spotify_lyrics(None, uri, &cache).await.is_none(), "{uri}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -10235,17 +10428,17 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let found = crate::lyrics::from_text("[00:01.00] A test line");
 
-        crate::lyrics::store(&root.join("spotify-kept.json"), &found);
+        crate::lyrics::store(&root.join("spotify-000000000000000000kept.json"), &found);
         assert_eq!(
-            spotify_lyrics(None, "spotify:track:kept", &root).await,
+            spotify_lyrics(None, "spotify:track:000000000000000000kept", &root).await,
             found
         );
 
-        let old_none = root.join("spotify-gone.json");
+        let old_none = root.join("spotify-000000000000000000gone.json");
         crate::lyrics::store(&old_none, &None);
         assert_eq!(crate::lyrics::cached(&old_none), Some(None), "as it was");
         assert!(
-            spotify_lyrics(None, "spotify:track:gone", &root)
+            spotify_lyrics(None, "spotify:track:000000000000000000gone", &root)
                 .await
                 .is_none()
         );

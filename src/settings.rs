@@ -335,6 +335,10 @@ pub struct Settings {
     pub sidebar_compact: bool,
     /// Show the Library as responsive cover cards instead of rows.
     pub sidebar_grid: bool,
+    /// The sidebar narrowed to a column of covers, without names.
+    pub sidebar_rail: bool,
+    /// The connected stats.fm profile's id.
+    pub statsfm_user: Option<String>,
     pub sidebar_width: f32,
     pub lyrics_width: f32,
     pub queue_width: f32,
@@ -532,6 +536,8 @@ impl Default for Settings {
             art_expanded: false,
             sidebar_compact: false,
             sidebar_grid: false,
+            sidebar_rail: false,
+            statsfm_user: None,
             sidebar_width: 250.0,
             lyrics_width: 360.0,
             queue_width: 360.0,
@@ -1446,6 +1452,19 @@ mod tests {
         let json = serde_json::to_string(&settings).unwrap();
         let restored: Settings = serde_json::from_str(&json).unwrap();
         assert!(restored.sidebar_compact);
+    }
+
+    #[test]
+    fn the_cover_column_round_trips_and_older_settings_keep_the_full_sidebar() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.sidebar_rail);
+        let settings = Settings {
+            sidebar_rail: true,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert!(restored.sidebar_rail);
     }
 
     #[test]

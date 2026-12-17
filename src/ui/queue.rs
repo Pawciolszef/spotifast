@@ -34,7 +34,18 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     contents(app, ui, false);
 }
 
+/// Draws the panel open.
 pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
+    draw_panel(app, ui, true);
+}
+
+/// Draws the panel sliding toward shown or hidden, as it is set to be.
+pub(super) fn side_panel_sliding(app: &mut App, ui: &mut egui::Ui) {
+    let wanted = app.show_queue_panel;
+    draw_panel(app, ui, wanted);
+}
+
+fn draw_panel(app: &mut App, ui: &mut egui::Ui, wanted: bool) {
     let palette = app.palette;
     let fit = super::yielding_panel(
         ui,
@@ -53,86 +64,36 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
                 .fill(palette.panel)
                 .inner_margin(Margin::symmetric(12, 12)),
         );
-    let response = panel.show(ui, |ui| {
-        let window_controls = super::window_controls_reservation(
-            ui.ctx(),
-            app.show_queue_panel,
-            app.show_lyrics_panel,
-            ui.available_width(),
-        );
-        ui.add_space(window_controls.queue_top);
-        // Measure buttons first and give the remaining width to the chips.
-        // Without `shrink_left`, wrapped chips can overlap the close button.
-        let tab = app.queue_tab;
-        let offer_save = tab == QueueTab::Queue && !app.queue_playlist_uris().is_empty();
-        let mut picked = None;
-        let mut close = false;
-        let mut save = false;
-        egui::Sides::new().shrink_left().show(
-            ui,
-            |ui| {
-                ui.add_space(4.0);
-                picked = widgets::chips(
-                    ui,
-                    &palette,
-                    &[
-                        (QueueTab::Queue, &gettext(app.locale, "Queue")),
-                        (QueueTab::Recents, &gettext(app.locale, "Recent")),
-                    ],
-                    tab,
-                );
-            },
-            |ui| {
-                close = theme::icon_button(
-                    ui,
-                    Icon::X,
-                    18.0,
-                    palette.secondary,
-                    palette.text,
-                    &gettext(app.locale, "Close"),
-                )
-                .clicked();
-                save = save_button(ui, &palette, offer_save, app.locale);
-            },
-        );
-        if let Some(tab) = picked {
-            app.actions.push(Action::SetQueueTab(tab));
-        }
-        if close {
-            app.actions.push(Action::ToggleQueuePanel);
-        }
-        if save {
-            app.actions.push(Action::SaveQueueAsPlaylist);
-        }
-        ui.add_space(8.0);
-        // Lazy load recents when tab becomes visible.
-        if app.queue_tab == QueueTab::Recents
-            && !app.recents.loading
-            && !app.recents.complete
-            && app.recents.items.is_empty()
-            && app.recents.error.is_none()
-        {
-            app.actions.push(Action::LoadMoreRecents);
-        }
-        crate::autoscroll::show(
-            ui,
-            "queue-panel-scroll",
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                // Keep rows and headings clear of the scroll bar.
-                .content_margin(egui::Margin {
-                    left: 0,
-                    right: 12,
-                    top: 0,
-                    bottom: 0,
-                }),
-            egui::Vec2b::new(false, true),
-            |ui| match app.queue_tab {
-                QueueTab::Queue => contents(app, ui, true),
-                QueueTab::Recents => recents_contents(app, ui),
-            },
-        );
-    });
+    // The panel slides in and out instead of appearing at once.
+    let mut shown = wanted;
+    let response = panel
+        .drag_to_open(false)
+        .show_collapsible(ui, &mut shown, |ui| {
+            if !app.queue_full {
+                super::lyrics::paint_panel_backdrop(app, ui);
+            }
+            super::arriving(ui, "right-panel", 0, |ui| {
+                super::arriving(ui, "queue-view", u64::from(app.queue_full), |ui| {
+                    if app.queue_full {
+                        full_queue(app, ui);
+                    } else {
+                        now_playing_view(app, ui);
+                    }
+                });
+            });
+        });
+    // Dragged narrower than it can be, the panel closes.
+    if wanted && !shown {
+        app.actions.push(Action::ToggleQueuePanel);
+    }
+    let Some(response) = response else {
+        return;
+    };
+    // Mid-slide the panel draws narrower than it is, which is no width
+    // anyone chose.
+    if !super::panel_settled(ui, "queue-panel", shown) {
+        return;
+    }
     let width = response.response.rect.width();
     // Adopt the drawn width only from the person's own drag. The panel
     // also draws clamped copies of widths chosen elsewhere (the
@@ -141,6 +102,446 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
     if (width - app.settings.queue_width).abs() > 1.0 && super::panel_dragged(ui, "queue-panel") {
         app.settings.queue_width = width;
         app.actions.push(Action::SettingsChanged);
+    }
+}
+
+/// How many songs to come the Now playing view lists before the button to
+/// the whole queue.
+const NEXT_IN_QUEUE: usize = 3;
+
+/// The queue panel's first view, as Spotify's Now playing view: the song's
+/// cover large, its name, its lyrics as they are sung, how often it was
+/// played, and the next few songs, with the whole queue a click away.
+fn now_playing_view(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let window_controls = super::window_controls_reservation(
+        ui.ctx(),
+        app.show_queue_panel,
+        app.show_lyrics_panel,
+        ui.available_width(),
+    );
+    ui.add_space(window_controls.queue_top);
+    let heading = app
+        .playing_from()
+        .map(|from| from.name.to_string())
+        .unwrap_or_else(|| gettext(app.locale, "Now playing").to_string());
+    let mut close = false;
+    let mut full = false;
+    egui::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.add_space(4.0);
+            theme::text(ui, heading, theme::bold(16.0), palette.text);
+        },
+        |ui| {
+            close = theme::icon_button(
+                ui,
+                Icon::X,
+                18.0,
+                palette.secondary,
+                palette.text,
+                &gettext(app.locale, "Close"),
+            )
+            .clicked();
+            full = theme::icon_button(
+                ui,
+                Icon::ListVideo,
+                18.0,
+                palette.secondary,
+                palette.text,
+                &gettext(app.locale, "Open queue"),
+            )
+            .clicked();
+        },
+    );
+    if close {
+        app.actions.push(Action::ToggleQueuePanel);
+    }
+    if full {
+        app.actions.push(Action::ShowFullQueue(true));
+    }
+    ui.add_space(10.0);
+    crate::autoscroll::show(
+        ui,
+        "queue-now-playing-scroll",
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 6,
+                top: 0,
+                bottom: 12,
+            }),
+        egui::Vec2b::new(false, true),
+        |ui| now_playing_contents(app, ui),
+    );
+}
+
+fn now_playing_contents(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let Some(now) = app.now_playing() else {
+        widgets::empty_state(
+            ui,
+            &palette,
+            Icon::Music,
+            &gettext(app.locale, "Nothing playing"),
+            &gettext(app.locale, "Play a song to see it here."),
+        );
+        return;
+    };
+    // Cards sit a shade off the wash, in either theme.
+    let card = palette
+        .text
+        .gamma_multiply(if palette.dark { 0.07 } else { 0.05 });
+    let side = ui.available_width();
+    let (cover, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    ui.painter().add(
+        egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 30,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(if palette.dark { 110 } else { 50 }),
+        }
+        .as_shape(cover, 10.0),
+    );
+    widgets::playing_cover(
+        ui,
+        &palette,
+        app.backend.art(),
+        "queue-now-playing",
+        now.art_url.as_deref().or(now.art_small.as_deref()),
+        cover,
+        10.0,
+    );
+    ui.add_space(14.0);
+    let mut like = false;
+    egui::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&now.title)
+                            .font(theme::bold(22.0))
+                            .color(palette.text),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&now.subtitle)
+                            .font(theme::regular(14.0))
+                            .color(palette.secondary),
+                    )
+                    .truncate(),
+                );
+            });
+        },
+        |ui| {
+            if now.is_episode {
+                return;
+            }
+            let saved = app.is_saved(&now.uri).unwrap_or(false);
+            let (icon, color, hover, tip) = if saved {
+                (
+                    Icon::HeartFilled,
+                    palette.accent,
+                    palette.accent_hover,
+                    gettext(app.locale, "Remove from Liked Songs"),
+                )
+            } else {
+                (
+                    Icon::Heart,
+                    palette.secondary,
+                    palette.text,
+                    gettext(app.locale, "Save to Liked Songs"),
+                )
+            };
+            like = theme::icon_button(ui, icon, 20.0, color, hover, &tip).clicked();
+        },
+    );
+    if like {
+        app.actions.push(Action::ToggleSaved(now.uri.clone()));
+    }
+    ui.add_space(16.0);
+    if !now.is_episode {
+        super::lyrics::lyrics_card(app, ui, card);
+        ui.add_space(12.0);
+        statsfm_card(app, ui, card, &now);
+        ui.add_space(12.0);
+    }
+    next_in_queue_card(app, ui, card);
+}
+
+/// How often the connected stats.fm profile played the song, or the way
+/// to connect one.
+fn statsfm_card(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    fill: egui::Color32,
+    now: &crate::app::NowPlaying,
+) {
+    let palette = app.palette;
+    let connected = app.settings.statsfm_user.is_some();
+    if connected && app.statsfm.track_uri.as_deref() != Some(now.uri.as_str()) {
+        app.actions.push(Action::LoadStatsFmTrack);
+    }
+    let response = Frame::new()
+        .fill(fill)
+        .corner_radius(12)
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::icon(ui, Icon::TrendingUp, 16.0, palette.accent);
+                theme::text(ui, "stats.fm", theme::bold(15.0), palette.text);
+            });
+            ui.add_space(6.0);
+            if !connected {
+                theme::text(
+                    ui,
+                    gettext(
+                        app.locale,
+                        "Connect your profile to see how often you played this.",
+                    ),
+                    theme::regular(13.0),
+                    palette.secondary,
+                );
+                return;
+            }
+            match &app.statsfm.track {
+                Loadable::Loaded(Some(stats)) if stats.streams > 0 => {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 18.0;
+                        for (value, label) in [
+                            (
+                                super::dialogs::grouped(stats.streams),
+                                gettext(app.locale, "Streams"),
+                            ),
+                            (
+                                super::dialogs::grouped(stats.duration_ms / 60_000),
+                                gettext(app.locale, "Minutes"),
+                            ),
+                        ] {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                theme::text(ui, value, theme::bold(22.0), palette.text);
+                                theme::text(ui, label, theme::regular(12.0), palette.secondary);
+                            });
+                        }
+                    });
+                }
+                Loadable::Loaded(_) => {
+                    theme::text(
+                        ui,
+                        gettext(app.locale, "Not in your stats.fm history yet."),
+                        theme::regular(13.0),
+                        palette.secondary,
+                    );
+                }
+                Loadable::Failed(error) => {
+                    theme::text(ui, error, theme::regular(13.0), palette.secondary);
+                }
+                Loadable::NotLoaded | Loadable::Loading => {
+                    theme::text(
+                        ui,
+                        gettext(app.locale, "Loading…"),
+                        theme::regular(13.0),
+                        palette.secondary,
+                    );
+                }
+            }
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        app.actions.push(Action::OpenStatsFm);
+    }
+}
+
+/// The next few songs, and the way to the whole queue.
+fn next_in_queue_card(app: &mut App, ui: &mut egui::Ui, fill: egui::Color32) {
+    let palette = app.palette;
+    Frame::new()
+        .fill(fill)
+        .corner_radius(12)
+        .inner_margin(Margin {
+            left: 8,
+            right: 8,
+            top: 14,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut open = false;
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.add_space(8.0);
+                    theme::text(
+                        ui,
+                        gettext(app.locale, "Next in queue"),
+                        theme::bold(15.0),
+                        palette.text,
+                    );
+                },
+                |ui| {
+                    ui.add_space(8.0);
+                    open = theme::link(
+                        ui,
+                        gettext(app.locale, "Open queue"),
+                        theme::semibold(13.0),
+                        palette.secondary,
+                    )
+                    .clicked();
+                },
+            );
+            if open {
+                app.actions.push(Action::ShowFullQueue(true));
+            }
+            ui.add_space(6.0);
+            match &app.queue {
+                Loadable::Loaded(_) => {}
+                Loadable::Failed(_) | Loadable::Loading | Loadable::NotLoaded => {
+                    widgets::loading_row(ui, &palette, app.locale);
+                    return;
+                }
+            }
+            let len = app.queue.get().map_or(0, |queue| queue.queue.len());
+            if len == 0 {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    theme::text(
+                        ui,
+                        gettext(app.locale, "Nothing queued"),
+                        theme::regular(13.0),
+                        palette.secondary,
+                    );
+                });
+                return;
+            }
+            for index in 0..len.min(NEXT_IN_QUEUE) {
+                queue_row(app, ui, index, true, 0.0);
+            }
+            if len > NEXT_IN_QUEUE {
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    if theme::pill_button(
+                        ui,
+                        &palette,
+                        &gettext(app.locale, "Show more queue"),
+                        false,
+                    )
+                    .clicked()
+                    {
+                        app.actions.push(Action::ShowFullQueue(true));
+                    }
+                });
+            }
+        });
+}
+
+/// The whole queue, as the panel showed it before: what plays next and what
+/// was played, with the way back to what is playing.
+fn full_queue(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    {
+        {
+            let window_controls = super::window_controls_reservation(
+                ui.ctx(),
+                app.show_queue_panel,
+                app.show_lyrics_panel,
+                ui.available_width(),
+            );
+            ui.add_space(window_controls.queue_top);
+            // Measure buttons first and give the remaining width to the chips.
+            // Without `shrink_left`, wrapped chips can overlap the close button.
+            let tab = app.queue_tab;
+            let offer_save = tab == QueueTab::Queue && !app.queue_playlist_uris().is_empty();
+            let mut picked = None;
+            let mut close = false;
+            let mut save = false;
+            let mut back = false;
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    back = theme::icon_button(
+                        ui,
+                        Icon::ArrowLeft,
+                        18.0,
+                        palette.secondary,
+                        palette.text,
+                        &gettext(app.locale, "Back to Now playing"),
+                    )
+                    .clicked();
+                    ui.add_space(2.0);
+                    picked = widgets::chips(
+                        ui,
+                        &palette,
+                        &[
+                            (QueueTab::Queue, &gettext(app.locale, "Queue")),
+                            (QueueTab::Recents, &gettext(app.locale, "Recent")),
+                        ],
+                        tab,
+                    );
+                },
+                |ui| {
+                    close = theme::icon_button(
+                        ui,
+                        Icon::X,
+                        18.0,
+                        palette.secondary,
+                        palette.text,
+                        &gettext(app.locale, "Close"),
+                    )
+                    .clicked();
+                    save = save_button(ui, &palette, offer_save, app.locale);
+                },
+            );
+            if back {
+                app.actions.push(Action::ShowFullQueue(false));
+            }
+            if let Some(tab) = picked {
+                app.actions.push(Action::SetQueueTab(tab));
+            }
+            if close {
+                app.actions.push(Action::ToggleQueuePanel);
+            }
+            if save {
+                app.actions.push(Action::SaveQueueAsPlaylist);
+            }
+            ui.add_space(8.0);
+            // Lazy load recents when tab becomes visible.
+            if app.queue_tab == QueueTab::Recents
+                && !app.recents.loading
+                && !app.recents.complete
+                && app.recents.items.is_empty()
+                && app.recents.error.is_none()
+            {
+                app.actions.push(Action::LoadMoreRecents);
+            }
+            crate::autoscroll::show(
+                ui,
+                "queue-panel-scroll",
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    // Keep rows and headings clear of the scroll bar.
+                    .content_margin(egui::Margin {
+                        left: 0,
+                        right: 12,
+                        top: 0,
+                        bottom: 0,
+                    }),
+                egui::Vec2b::new(false, true),
+                |ui| match app.queue_tab {
+                    QueueTab::Queue => contents(app, ui, true),
+                    QueueTab::Recents => recents_contents(app, ui),
+                },
+            );
+        }
     }
 }
 

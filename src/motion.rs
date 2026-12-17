@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 const RECHECK: Duration = Duration::from_secs(1);
 
 /// egui's easing time for hover, expansion and similar state changes.
-pub const ANIMATION_TIME: f32 = 0.12;
+pub const ANIMATION_TIME: f32 = 0.2;
 
 /// The system's preference, asked at most once a second.
 #[derive(Default)]
@@ -83,6 +83,12 @@ pub fn reduced(ctx: &egui::Context) -> bool {
 /// for, so it shows where it ends at once.
 pub fn seconds(ctx: &egui::Context, seconds: f32) -> f32 {
     if reduced(ctx) { 0.0 } else { seconds }
+}
+
+/// Whether animations end at once: less motion is asked for, or the frames
+/// come from tests, whose clock does not run.
+pub fn instant(ctx: &egui::Context) -> bool {
+    reduced(ctx) || cfg!(test)
 }
 
 /// A scroll to a place over `seconds`, or at once when less motion is asked

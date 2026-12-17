@@ -55,17 +55,26 @@ Spotifast connects only to the services below.
   service, which answers with the account's feed of new releases; when it
   cannot, the Web API is asked for the followed artists and their latest
   albums. The shelf is saved in the same Home cache.
-- **LRCLIB.** When the lyrics panel is open and neither Spotify nor, for a
-  local file, the file itself has lyrics for the song, Spotifast sends its
-  artist, title, album and length to [lrclib.net](https://lrclib.net).
+- **AMLL TTML database.** When the lyrics panel is open for a Spotify
+  track, Spotifast asks raw.githubusercontent.com for the file of that
+  track in the community [AMLL TTML
+  database](https://github.com/amll-dev/amll-ttml-db), which times words
+  one by one. The request names the Spotify track ID and nothing else; the
+  answer, a "none" included, is cached, and a "none" is asked again after a
+  week.
+- **LRCLIB.** When the lyrics panel is open and no word-timed lyrics came
+  from the AMLL database, Spotifast sends the song's artist, title, album
+  and length to [lrclib.net](https://lrclib.net): to look for words timed
+  one by one when Spotify's lyrics are timed by the line, or for any lyrics
+  when neither Spotify nor, for a local file, the file itself has them.
   Nothing identifying you is included. Short overloads are retried within a
   20-second lookup budget, respecting `Retry-After`; search can recover when
   the exact lookup is temporarily unavailable. A failed lookup can use older
   cached lyrics, but never caches an outage as a missing transcription.
 - **GitHub.** Once a day, Spotifast asks GitHub for the latest release. You
   can turn automatic checks off in Settings. Downloading an update, and the
-  first opening of MilkDrop, also fetch files from GitHub. No Spotify data is
-  sent.
+  first opening of MilkDrop, also fetch files from GitHub. These send no
+  Spotify data; the lyrics lookup above sends only a track ID.
 - **Your local network.** Spotifast looks for Spotify Connect speakers over
   mDNS and talks to the ones you choose.
 

@@ -871,12 +871,44 @@ fn sample_lyrics() -> crate::lyrics::Lyrics {
         (118_000, "Still the night is wide and the road is long"),
         (124_500, "And there's nowhere I would rather be"),
     ];
+    // Timed word by word, as the TTML database and LRCLIB time many songs:
+    // each word gets an even share of its line's six and a half seconds,
+    // so at the demo's position the sung line is lit part of the way, and
+    // one line has a background voice answering it.
+    let timed = |at_ms: u32, text: &str| -> Vec<crate::lyrics::Word> {
+        let words: Vec<&str> = text.split(' ').collect();
+        let share = 6_400 / words.len() as u32;
+        words
+            .iter()
+            .enumerate()
+            .map(|(index, word)| {
+                let start_ms = at_ms + share * index as u32;
+                let last = index + 1 == words.len();
+                crate::lyrics::Word {
+                    start_ms,
+                    end_ms: start_ms + share,
+                    text: if last {
+                        (*word).to_string()
+                    } else {
+                        format!("{word} ")
+                    },
+                }
+            })
+            .collect()
+    };
     crate::lyrics::Lyrics {
         lines: lines
             .iter()
             .map(|(at_ms, text)| crate::lyrics::Line {
                 at_ms: Some(*at_ms),
                 text: (*text).to_string(),
+                words: timed(*at_ms, text),
+                background: if *at_ms == 85_500 {
+                    timed(*at_ms + 4_800, "(rather be)")
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
             })
             .collect(),
         synced: true,
@@ -1369,6 +1401,61 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.library.filter = "No matching playlist".into();
             }
             "queue" => app.show_queue_panel = true,
+            "now-playing" => {
+                app.show_queue_panel = true;
+                app.lyrics_uri = app.now_playing().map(|now| now.uri);
+                app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+                app.lyrics_following = true;
+                app.settings.statsfm_user = Some("demo".into());
+                app.statsfm.track_uri = app.now_playing().map(|now| now.uri);
+                app.statsfm.track = Loadable::Loaded(Some(crate::statsfm::TrackStats {
+                    streams: 148,
+                    duration_ms: 148 * 214_000,
+                }));
+            }
+            "queue-full" => {
+                app.show_queue_panel = true;
+                app.queue_full = true;
+            }
+            "statsfm" => {
+                app.settings.statsfm_user = Some("demo".into());
+                app.statsfm.user = Some(crate::statsfm::User {
+                    id: "demo".into(),
+                    custom_id: Some("carmine".into()),
+                    display_name: "Carmine".into(),
+                    image: None,
+                    is_plus: true,
+                });
+                app.statsfm.profile = Loadable::Loaded(crate::statsfm::Profile {
+                    totals: Some(crate::statsfm::Totals {
+                        streams: 4_812,
+                        duration_ms: 16_204 * 60_000,
+                        tracks: 1_377,
+                        artists: 512,
+                    }),
+                    tracks: ["Rosewood", "Kerala", "Cirrus", "Kong", "Atlas"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, name)| crate::statsfm::TopTrack {
+                            name: name.into(),
+                            artists: "Bonobo".into(),
+                            image: None,
+                            streams: 90 - index as u64 * 13,
+                        })
+                        .collect(),
+                    artists: ["Bonobo", "Tycho", "Four Tet", "Caribou", "Floating Points"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, name)| crate::statsfm::TopArtist {
+                            name: name.into(),
+                            image: None,
+                            streams: 600 - index as u64 * 90,
+                        })
+                        .collect(),
+                });
+                app.dialog = Some(crate::model::Dialog::StatsFm);
+            }
+            "statsfm-connect" => app.dialog = Some(crate::model::Dialog::StatsFm),
             "friends" => {
                 app.show_friends_panel = true;
                 app.friends = Loadable::Loaded(demo_friends());
@@ -1952,6 +2039,19 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             }
             // Full-screen lyrics drawn in the window as it is, for shots at
             // a chosen size, which a real full screen would override.
+            "rail" => app.settings.sidebar_rail = true,
+            "custom-titlebar" => {
+                app.settings.custom_titlebar = true;
+                fastframe_titlebar::set_enabled(true);
+            }
+            "lyrics-window" => {
+                app.lyrics_uri = app.now_playing().map(|now| now.uri);
+                app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+                app.lyrics_following = true;
+                app.show_lyrics_panel = true;
+                app.lyrics_fullscreen = Some(false);
+                app.lyrics_in_window = true;
+            }
             "lyrics-fullscreen-view" | "lyrics-fullscreen-instrumental" => {
                 app.lyrics_uri = app.now_playing().map(|now| now.uri);
                 let mut lyrics = sample_lyrics();
@@ -2985,6 +3085,7 @@ mod tests {
             let (ctx, mut app) = accessible_app(&format!("translated-queue-{locale:?}"));
             app.locale = locale;
             app.show_queue_panel = true;
+            app.queue_full = true;
             app.local_ready = true;
             app.local.track = Some(crate::player::LocalTrack {
                 uri: app.now_playing().unwrap().uri,
@@ -3179,7 +3280,9 @@ mod tests {
                     ),
                     (
                         Loadable::Loaded(Some(sample_lyrics())),
-                        vec![sample_lyrics().lines[0].text.clone()],
+                        // Lines are drawn word by word, a word held a
+                        // second or more letter by letter.
+                        vec!["keep".to_string()],
                     ),
                 ] {
                     app.lyrics = state;
@@ -3225,6 +3328,7 @@ mod tests {
                 }
             }
             app.queue_tab = QueueTab::Recents;
+            app.queue_full = true;
             app.recents.items.clear();
             app.recents_view = std::sync::Arc::from([]);
             app.recents.loaded_once = true;
@@ -9245,6 +9349,7 @@ mod tests {
 
         for (queue, lyrics) in [(false, false), (true, false), (false, true), (true, true)] {
             app.show_queue_panel = queue;
+            app.queue_full = true;
             app.show_lyrics_panel = lyrics;
             let placed = drawn(&mut app);
             if queue {
@@ -9288,6 +9393,7 @@ mod tests {
         app.attach(&ctx);
         populate(&mut app);
         app.show_queue_panel = true;
+        app.queue_full = true;
 
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -9403,7 +9509,7 @@ mod tests {
             app.lyrics_following = true;
             let remote = app.remote.as_mut().unwrap();
             remote.state.is_playing = false;
-            remote.state.progress_ms = Some(106_000);
+            remote.state.progress_ms = Some(112_000);
             let mut centre = None;
             for frame in 0..60 {
                 let mut output = ctx.run_ui(
@@ -9419,9 +9525,9 @@ mod tests {
                 );
                 output.textures_delta.clear();
                 centre = output.shapes.iter().find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text)
-                        if text.galley.job.text == "Somewhere past the county line" =>
-                    {
+                    // Lines are drawn word by word: a word stands for the
+                    // line.
+                    egui::Shape::Text(text) if text.galley.job.text == "stars" => {
                         Some(text.pos.y + text.galley.size().y / 2.0)
                     }
                     _ => None,
@@ -9471,7 +9577,8 @@ mod tests {
                 output.textures_delta.clear();
                 shapes = output.shapes;
             }
-            let lyric = find(&shapes, "Somewhere past the county line");
+            // Lines are drawn word by word: a word stands for one.
+            let lyric = find(&shapes, "stars");
             let detail = find(&shapes, "No timed lyrics for this track.");
             if words {
                 let lyric = lyric.expect("the words are drawn");
@@ -9566,11 +9673,12 @@ mod tests {
         app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
         app.lyrics_following = false;
         // Light differs from the dark palette this view is always drawn in.
-        let accent = crate::theme::Palette::light().accent;
         ctx.set_theme(egui::Theme::Light);
-        let mut sizes = Vec::new();
+        // Where the first and the last word of a line sit, from the
+        // middle of each, and what colour the first is drawn in.
+        let mut spans = Vec::new();
         let mut sung = None;
-        for (step, position) in [0, 41_000].into_iter().enumerate() {
+        for (step, position) in [0, 54_000].into_iter().enumerate() {
             let remote = app.remote.as_mut().unwrap();
             remote.state.is_playing = false;
             remote.state.progress_ms = Some(position);
@@ -9586,28 +9694,53 @@ mod tests {
                 let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
                 output.textures_delta.clear();
                 if frame == 29 {
-                    let line = output
-                        .shapes
-                        .iter()
-                        .find_map(|shape| {
-                            if let egui::Shape::Text(text) = &shape.shape
-                                && text.galley.job.text
-                                    == "Streetlights blinking down the river road"
-                            {
-                                sung = text.galley.job.sections.first().map(|s| s.format.color);
-                                Some(text.galley.rows.len())
-                            } else {
-                                None
-                            }
+                    let word = |wanted: &str| {
+                        output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text) if text.galley.job.text == wanted => {
+                                    Some(text.clone())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| {
+                                let all: Vec<String> = output
+                                    .shapes
+                                    .iter()
+                                    .filter_map(|shape| match &shape.shape {
+                                        egui::Shape::Text(text) => {
+                                            Some(text.galley.job.text.clone())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                                panic!("the lyric line is rendered: {all:?}")
+                            })
+                    };
+                    let first = word("keep");
+                    let last = word("sleep");
+                    let middle =
+                        |text: &egui::epaint::TextShape| text.pos + text.galley.size() / 2.0;
+                    spans.push(middle(&last) - middle(&first));
+                    sung = first.override_text_color.or_else(|| {
+                        first.galley.rows.first().and_then(|row| {
+                            row.visuals.mesh.vertices.first().map(|vertex| vertex.color)
                         })
-                        .expect("the lyric line is rendered");
-                    sizes.push(line);
+                    });
                 }
             }
         }
         app.backend.shutdown();
-        assert_eq!(sizes[0], sizes[1], "highlighting must not rewrap a line");
-        assert_eq!(sung, Some(accent), "the sung line takes the theme's accent");
+        assert!(
+            (spans[0] - spans[1]).length() < 2.0,
+            "highlighting must not rewrap or move a line: {spans:?}"
+        );
+        let sung = sung.expect("the sung word has a colour");
+        assert!(
+            sung.r() == sung.g() && sung.g() == sung.b() && sung.a() > 200,
+            "the sung line is white, clear over any picture: {sung:?}"
+        );
     }
 
     #[test]
@@ -10444,6 +10577,7 @@ mod tests {
         frame(&ctx, &mut app);
         app.settings.sidebar_visible = true;
         app.show_queue_panel = true;
+        app.queue_full = true;
         app.show_devices = true;
         frame(&ctx, &mut app);
         // Draw the Playing next section with a manual queue row.
@@ -10543,6 +10677,7 @@ mod tests {
                 .collect();
         }
         app.show_queue_panel = true;
+        app.queue_full = true;
         for _ in 0..3 {
             frame(&ctx, &mut app);
         }
@@ -11233,6 +11368,7 @@ mod tests {
     fn dropping_a_dragged_song_on_the_open_queue_list_queues_it() {
         let (ctx, mut app) = accessible_app("queue-list-drop");
         app.show_queue_panel = true;
+        app.queue_full = true;
         let source_uri = app
             .queue
             .get()
@@ -11334,6 +11470,7 @@ mod tests {
     fn dragging_a_queued_row_within_the_queue_reorders_it() {
         let (ctx, mut app) = accessible_app("queue-reorder");
         app.show_queue_panel = true;
+        app.queue_full = true;
         let uris = seed_queued_songs(&mut app);
         for _ in 0..3 {
             frame_events(&ctx, &mut app, vec![]);
@@ -11417,6 +11554,7 @@ mod tests {
         use egui::accesskit::Role;
         let (ctx, mut app) = accessible_app("queue-remove");
         app.show_queue_panel = true;
+        app.queue_full = true;
         let uris = seed_queued_songs(&mut app);
         for _ in 0..3 {
             frame_events(&ctx, &mut app, vec![]);
@@ -11503,6 +11641,7 @@ mod tests {
     fn dragging_a_queued_row_while_next_advances_moves_the_dragged_song() {
         let (ctx, mut app) = accessible_app("queue-reorder-mid-drag-advance");
         app.show_queue_panel = true;
+        app.queue_full = true;
         let uris = seed_queued_songs(&mut app);
         for _ in 0..3 {
             frame_events(&ctx, &mut app, vec![]);
@@ -11599,6 +11738,7 @@ mod tests {
     fn dropping_a_queued_row_on_next_up_does_nothing() {
         let (ctx, mut app) = accessible_app("queue-reorder-next-up-not-a-target");
         app.show_queue_panel = true;
+        app.queue_full = true;
         let uris = seed_queued_songs(&mut app);
         for _ in 0..3 {
             frame_events(&ctx, &mut app, vec![]);
@@ -11700,6 +11840,7 @@ mod tests {
         use egui::accesskit::Role;
         let (ctx, mut app) = accessible_app("queue-drag-scroll");
         app.show_queue_panel = true;
+        app.queue_full = true;
         seed_queued_songs(&mut app);
         let songs: Vec<Track> = (3..40)
             .map(|index| {
@@ -11792,6 +11933,7 @@ mod tests {
         use egui::accesskit::Role;
         let (ctx, mut app) = accessible_app("queue-empty-playing-next-not-a-target");
         app.show_queue_panel = true;
+        app.queue_full = true;
         // Make the local player the active target, like `seed_queued_songs`,
         // but leave "Playing next" empty.
         app.local_ready = true;
@@ -11938,6 +12080,7 @@ mod tests {
     fn dropping_a_new_song_at_a_queue_position_inserts_it_there() {
         let (ctx, mut app) = accessible_app("queue-insert-position");
         app.show_queue_panel = true;
+        app.queue_full = true;
         let uris = seed_queued_songs(&mut app);
         for _ in 0..3 {
             frame_events(&ctx, &mut app, vec![]);
@@ -12019,6 +12162,7 @@ mod tests {
     fn dropping_on_the_queue_without_local_playback_still_just_appends() {
         let (ctx, mut app) = accessible_app("queue-remote-fallback");
         app.show_queue_panel = true;
+        app.queue_full = true;
         let uris = seed_queued_songs(&mut app);
         app.local_ready = false;
         assert!(!app.queue_locally_reorderable());
@@ -12434,6 +12578,7 @@ mod tests {
                         accessible_app(&format!("insert-drag-{from_queue}-{compact}-{position}"));
                     app.settings.tracklist_compact = compact;
                     app.show_queue_panel = from_queue;
+                    app.queue_full = true;
                     app.open(Page::Playlist("pl1".into()));
                     let items = &mut app.playlist_pages.get_mut("pl1").unwrap().items;
                     items.items.truncate(4);
@@ -13369,6 +13514,7 @@ mod tests {
         app.open(Page::Playlist("pl1".into()));
         for panel in [None, Some("queue"), Some("lyrics")] {
             app.show_queue_panel = panel == Some("queue");
+            app.queue_full = true;
             app.show_lyrics_panel = panel == Some("lyrics");
             for (label, state) in [
                 (None, DownloadState::Idle),
@@ -13742,6 +13888,7 @@ mod tests {
             app.actions.push(Action::SettingsChanged);
             for panel in ["queue", "lyrics"] {
                 app.show_queue_panel = panel == "queue";
+                app.queue_full = true;
                 app.show_lyrics_panel = panel == "lyrics";
                 for width in [760.0, 1080.0, 1600.0] {
                     for _ in 0..3 {

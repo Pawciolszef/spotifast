@@ -41,4 +41,8 @@ pub fn show<R>(
 
 pub fn lyrics(_ui: &Ui, _id: Id) {}
 
+pub fn lyrics_view(_ui: &Ui, _rect: Rect, _id: Id, _offset: f32, _max: f32) -> Option<f32> {
+    None
+}
+
 pub fn playlist(_ui: &mut Ui, _rect: Rect, _offset: usize, _maximum: usize, _row_points: f32) {}
