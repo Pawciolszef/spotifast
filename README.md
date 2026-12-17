@@ -70,11 +70,16 @@ fork keeps all of that and layers more motion and colour on top.
 - All new text is translated into every language Spotifast supports, and
   every animation respects your system's reduced-motion setting.
 
-## Building
+## Download
 
-There are no releases yet, so build it yourself. Everything else, including
-setup and requirements, is the same as
+Windows x64 builds are on the [Releases](../../releases) page: unzip and run
+`Spotifast.exe`. They're built by GitHub Actions from this repository's tags
+and aren't code-signed, so Windows SmartScreen may warn you the first time.
+
+Setup and requirements are the same as
 [upstream Spotifast](https://github.com/crmne/spotifast#start-listening).
+
+## Building
 
 ```sh
 # Pinned toolchain from rust-toolchain.toml

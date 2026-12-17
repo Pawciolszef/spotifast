@@ -1,0 +1,89 @@
+name: Release
+
+# A tag such as v0.18.0-anim.1 builds Spotifast Animated for Windows and
+# publishes the zip as a GitHub release of this fork. Run it by hand from
+# the Actions tab to build without publishing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: windows (x86_64)
+    runs-on: windows-latest
+    env:
+      # projectm-sys asks CMake for the Visual Studio generator, which the
+      # runner image no longer satisfies; Ninja inside the MSVC environment
+      # builds the same thing (as upstream's release workflow does).
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the compiler; this installs that one.
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup show
+
+      # libprojectM (MilkDrop) reads OpenGL through GLEW on Windows, built
+      # against vcpkg's static-CRT triplet to match .cargo/config.toml.
+      - name: GLEW for libprojectM
+        run: vcpkg install glew:x64-windows-static
+
+      - name: MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # The zip must run on a clean Windows machine without a separately
+      # installed Visual C++ runtime, and the binary must start.
+      - name: Check the binary
+        shell: pwsh
+        run: |
+          $binary = "target\release\spotifast.exe"
+          $imports = & dumpbin /dependents $binary | Out-String
+          $runtime = $imports | Select-String -Pattern 'MSVCP[0-9_]*\.dll|VCRUNTIME[0-9_]*\.dll'
+          if ($runtime) { throw "Spotifast imports an MSVC runtime:`n$runtime" }
+          $version = (& $binary --version | Out-String).Trim()
+          if ($version -notmatch '^spotifast \d+\.\d+\.\d+') { throw "Unexpected --version output: $version" }
+          Write-Output $version
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "Spotifast-Animated-${{ github.ref_name }}-windows-x64" -replace '[\\/]', '-'
+          New-Item -ItemType Directory -Path "dist\$name" | Out-Null
+          Copy-Item target\release\spotifast.exe "dist\$name\Spotifast.exe"
+          Copy-Item README.md, LICENSE "dist\$name\"
+          Compress-Archive -Path "dist\$name" -DestinationPath "dist\$name.zip"
+          "ZIP=dist/$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spotifast-animated-windows-x64
+          path: ${{ env.ZIP }}
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$ZIP" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Spotifast Animated $GITHUB_REF_NAME" \
+            --generate-notes \
+            --prerelease
