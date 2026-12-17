@@ -4995,7 +4995,7 @@ impl App {
 
         // Not on a metered connection or without internet: the check waits
         // for a connection that will do, and checking by hand still works.
-        if self.settings.check_for_updates
+        if self.checks_for_updates()
             && !self.offline
             && !self.downloads_wait()
             && self
@@ -15302,8 +15302,15 @@ impl App {
         }
     }
 
+    /// Whether updates are checked for on their own: never in this fork,
+    /// which does not update itself (see [`crate::updates::SELF_UPDATE`]).
+    fn checks_for_updates(&self) -> bool {
+        crate::updates::SELF_UPDATE && self.settings.check_for_updates
+    }
+
     fn check_for_updates(&mut self, manual: bool) {
-        if self.update_checking
+        if !crate::updates::SELF_UPDATE
+            || self.update_checking
             || (self.offline && self.update_source.is_github())
             || !matches!(
                 self.update_download,
@@ -15882,7 +15889,7 @@ impl App {
             deadlines.push(self.last_eviction + EVICT_EVERY);
         }
         // A check or a download on its way wakes the app when it answers.
-        if self.settings.check_for_updates
+        if self.checks_for_updates()
             && !self.offline
             && !self.downloads_wait()
             && !self.update_checking

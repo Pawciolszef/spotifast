@@ -32,6 +32,15 @@ use std::sync::Mutex;
 /// The version this build is.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Whether this build updates itself. This fork publishes no releases, and
+/// the releases [`CONFIG`] would find are upstream Spotifast's: installing
+/// one would replace the fork with upstream and undo every change it
+/// makes, on its own at the next start while **Update automatically** is
+/// on. So the fork never checks for, downloads or installs an update, and
+/// Settings leaves out the controls for it. The machinery stays as upstream
+/// wrote it, and its tests still run it.
+pub const SELF_UPDATE: bool = cfg!(test);
+
 /// Where the release files are.
 const DOWNLOADS: &str = "https://github.com/crmne/spotifast/releases/download";
 
@@ -108,6 +117,10 @@ pub fn offer(release: &str, automatic: bool, newest_run: Option<&str>) -> Offer 
 /// helper took it and this process must quit now; it relaunches Spotifast
 /// with `arguments` once the new version is in place.
 pub fn install_kept(automatic: bool, newest_run: Option<&str>, arguments: Vec<String>) -> bool {
+    // An upstream release an earlier build downloaded stays where it is.
+    if !SELF_UPDATE {
+        return false;
+    }
     let updater = Updater::new(CONFIG, NoNetwork);
     let prepared = match updater.kept() {
         Ok(Some(prepared)) => prepared,
