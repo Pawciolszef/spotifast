@@ -38,6 +38,24 @@ fork keeps all of that and layers more motion and colour on top.
 - Lyrics timed only by the line light up a whole line at a time. The fork
   never guesses word timings, so no fake sweep runs ahead of the singer.
 
+### Two lyrics animations to pick from
+
+- **Spotify style**, the default, is the look described above. **Apple Music
+  style** fills, lifts and glows the words as they're sung and blurs the
+  other lines.
+- Switch between them with the gear in any lyrics view, or in Settings →
+  Lyrics. The choice covers the lyrics panel, full screen and the Now
+  playing card, for word-timed and line-timed lyrics alike.
+
+### Your own TTML lyrics
+
+- Missing or wrong lyrics? Play the song, click the gear in the lyrics view
+  and pick **Upload TTML…**. Your file then comes before every other source
+  for that song, including the same recording on another album.
+- **Your TTML lyrics** lists every song you've added a file for. Play it,
+  save a copy of the file, or delete it there.
+- The files stay on your computer. Nothing is uploaded anywhere.
+
 ### The album's colour across the whole app
 
 - With **Colour from album art** on (Settings → Appearance), the window,
@@ -67,8 +85,10 @@ fork keeps all of that and layers more motion and colour on top.
   the current song, and a window with your profile's statistics.
 - Spotify DJ: between songs it shows **DJ is speaking…** instead of jumping
   straight to the next track. This one is experimental.
-- All new text is translated into every language Spotifast supports, and
-  every animation respects your system's reduced-motion setting.
+- The lyrics features are translated into every language Spotifast supports.
+  The stats.fm window and parts of the Now playing panel are still in
+  English only.
+- Animations respect your system's reduced-motion setting.
 
 ## Download
 
