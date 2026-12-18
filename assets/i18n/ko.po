@@ -4296,6 +4296,108 @@ msgstr "무손실"
 msgid "DJ is speaking…"
 msgstr "DJ가 말하는 중…"
 
+#. Translators: A style of the lyrics' animation, the way Spotify's own apps show them. "Spotify" is a name.
+#: src/ui/own_lyrics.rs:32
+msgid "Spotify style"
+msgstr "Spotify 스타일"
+
+#. Translators: A style of the lyrics' animation, the way Apple Music shows them. "Apple Music" is a name.
+#: src/ui/own_lyrics.rs:37
+msgid "Apple Music style"
+msgstr "Apple Music 스타일"
+
+#. Translators: A button. Picks another TTML lyrics file for a song that already has one. TTML is a file format.
+#: src/ui/own_lyrics.rs:46
+msgid "Replace TTML…"
+msgstr "TTML 교체…"
+
+#. Translators: A button. Picks a TTML lyrics file on this computer for the playing song. TTML is a file format.
+#: src/ui/own_lyrics.rs:49
+msgid "Upload TTML…"
+msgstr "TTML 업로드…"
+
+#. Translators: TTML is a file format for timed lyrics.
+#: src/ui/own_lyrics.rs:55
+msgid "Use your own TTML files for songs. They stay on this computer and come before any other lyrics."
+msgstr "곡에 내 TTML 파일을 사용합니다. 파일은 이 컴퓨터에만 저장되며 다른 가사보다 먼저 표시됩니다."
+
+#: src/ui/own_lyrics.rs:71
+msgid "Lyrics settings"
+msgstr "가사 설정"
+
+#: src/ui/own_lyrics.rs:83 src/ui/settings.rs:1667
+msgid "Lyrics animation"
+msgstr "가사 애니메이션"
+
+#: src/ui/own_lyrics.rs:106 src/ui/own_lyrics.rs:202 src/ui/settings.rs:1674
+msgid "Your TTML lyrics"
+msgstr "내 TTML 가사"
+
+#: src/ui/own_lyrics.rs:229
+msgid "Play a song to upload a TTML file for it."
+msgstr "곡을 재생하면 그 곡의 TTML 파일을 업로드할 수 있습니다."
+
+#: src/ui/own_lyrics.rs:264
+msgid "You have not uploaded any TTML files yet."
+msgstr "아직 업로드한 TTML 파일이 없습니다."
+
+#. Translators: Saves a copy of a TTML lyrics file to a folder the listener picks.
+#: src/app.rs:14626 src/ui/own_lyrics.rs:351
+msgid "Save a copy…"
+msgstr "사본 저장…"
+
+#: src/app.rs:3331
+msgid "TTML file saved."
+msgstr "TTML 파일을 저장했습니다."
+
+#: src/app.rs:3336
+msgid "Couldn't read that file."
+msgstr "파일을 읽을 수 없습니다."
+
+#. Translators: TTML is a file format for timed lyrics.
+#: src/app.rs:3339
+msgid "That file holds no TTML lyrics."
+msgstr "파일에 TTML 가사가 없습니다."
+
+#: src/app.rs:3341
+msgid "Couldn't save the file."
+msgstr "파일을 저장할 수 없습니다."
+
+#. Translators: {title} is a song title.
+#: src/app.rs:4958
+msgid "Added your lyrics for “{title}”."
+msgstr "“{title}”의 가사를 추가했습니다."
+
+#. Translators: The title of the window that picks a file. TTML is a file format.
+#: src/app.rs:14616
+msgid "Choose a TTML lyrics file"
+msgstr "TTML 가사 파일 선택"
+
+#. Translators: A kind of file in the window that picks a file. TTML is a file format.
+#: src/app.rs:14618 src/app.rs:14627
+msgid "TTML lyrics"
+msgstr "TTML 가사"
+
+#: src/ui/settings.rs:1668
+msgid "How the words move as they are sung, word by word or line by line."
+msgstr "노래에 맞춰 가사가 움직이는 방식입니다. 단어별 또는 줄별로 움직입니다."
+
+#: src/ui/settings.rs:1722
+msgid "Manage…"
+msgstr "관리…"
+
+#: src/ui/lyrics.rs:205 src/ui/lyrics.rs:382
+msgid "Fill the window with lyrics"
+msgstr "창을 가사로 채우기"
+
+#: src/ui/lyrics.rs:432
+msgid "Couldn't load the lyrics"
+msgstr "가사를 불러올 수 없습니다"
+
+#: src/ui/lyrics.rs:996
+msgid "Full screen"
+msgstr "전체 화면"
+
 #~ msgid "Otherwise it installs the next time Spotifast starts."
 #~ msgstr "지금 다시 시작하지 않으면 다음에 Spotifast를 시작할 때 설치됩니다."
 

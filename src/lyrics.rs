@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
 mod lyricsfile;
+pub mod own;
 pub mod ttml;
 
 const API: &str = "https://lrclib.net/api";

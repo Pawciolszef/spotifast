@@ -161,6 +161,12 @@ impl AppDirs {
         self.state.join("history.json")
     }
 
+    /// The TTML lyrics the listener gave to songs. See
+    /// [`crate::lyrics::own`].
+    pub fn own_lyrics_dir(&self) -> PathBuf {
+        self.config.join("lyrics")
+    }
+
     pub fn shared_web_token_file(&self) -> PathBuf {
         self.state.join("shared_web_api_token.json")
     }

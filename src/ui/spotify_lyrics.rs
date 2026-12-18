@@ -290,7 +290,6 @@ pub(super) fn show(
                 }
                 let words = painter.layout_job(job);
                 painter.galley(rect.min, words, SUNG);
-                ctx.request_repaint();
             } else {
                 let at = crate::bidi::galley_pos(rect, galley);
                 painter.galley_with_override_text_color(at, galley.clone(), color);

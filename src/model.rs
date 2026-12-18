@@ -1130,6 +1130,8 @@ pub enum Dialog {
     Shortcuts,
     /// The connected stats.fm profile, or the way to connect one.
     StatsFm,
+    /// The listener's own TTML lyrics.
+    OwnLyrics,
     /// The signed-in account is not Premium, so nothing will play.
     PremiumNeeded,
     /// Introduce personal Spotify apps to eligible listeners once.
@@ -1415,6 +1417,13 @@ pub enum Action {
     FollowLyrics,
     PauseLyricsFollow,
     RetryLyrics,
+    SetLyricsStyle(crate::settings::LyricsStyle),
+    /// Pick a TTML file for the playing song's lyrics.
+    UploadOwnLyrics,
+    /// Pick where to save a copy of the TTML file of the song at this URI.
+    CopyOwnLyrics(String),
+    /// Forget the TTML file of the song at this URI.
+    DeleteOwnLyrics(String),
     ToggleDevicesPopup,
     /// Ask GitHub for the latest release and report the result to the user.
     CheckForUpdates,

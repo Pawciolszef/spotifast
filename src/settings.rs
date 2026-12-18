@@ -101,6 +101,19 @@ impl PlayerBarVis {
     }
 }
 
+/// How the lyrics look and move as the song is sung, word by word or line
+/// by line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LyricsStyle {
+    /// As Spotify's own apps: plain bold lines that light up in turn.
+    #[default]
+    Spotify,
+    /// As Apple Music: words that fill, lift and glow as they are sung, and
+    /// the other lines blurred.
+    Apple,
+}
+
 /// Mini-player visualizer mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -320,6 +333,8 @@ pub struct Settings {
     /// headers of pages with their own art, and the whole window's
     /// backgrounds with the playing song's (see `theme::ArtWash`).
     pub accent_from_art: bool,
+    /// How the lyrics look and move as the song is sung.
+    pub lyrics_style: LyricsStyle,
     /// A spectrum or waveform of the playing song behind the player bar.
     pub player_bar_vis: PlayerBarVis,
     /// Allow clicks on the player bar background to cycle visualizer modes.
@@ -530,6 +545,7 @@ impl Default for Settings {
             theme_pair: crate::theme::ThemePair::default(),
             home: HomeSettings::default(),
             accent_from_art: true,
+            lyrics_style: LyricsStyle::default(),
             player_bar_vis: PlayerBarVis::Off,
             player_bar_vis_click: true,
             visualizer_fps: crate::milkdrop::DEFAULT_FPS,
@@ -1547,6 +1563,21 @@ mod tests {
             let restored: Settings = serde_json::from_value(json).unwrap();
             assert_eq!(restored.tray_icon, choice);
         }
+    }
+
+    #[test]
+    fn the_lyrics_look_like_spotifys_until_another_style_is_chosen() {
+        use super::LyricsStyle;
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.lyrics_style, LyricsStyle::Spotify);
+        let settings = Settings {
+            lyrics_style: LyricsStyle::Apple,
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&settings).unwrap();
+        assert!(text.contains(r#""lyrics_style":"apple""#), "{text}");
+        let restored: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.lyrics_style, LyricsStyle::Apple);
     }
 
     #[test]

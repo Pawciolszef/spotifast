@@ -785,6 +785,14 @@ pub struct App {
     lyrics_retry_at: Option<Instant>,
     /// The queued song whose lyrics were last looked up ahead of time.
     lyrics_prefetched: Option<String>,
+    /// The songs the listener gave TTML lyrics of their own.
+    pub own_lyrics: crate::lyrics::own::Store,
+    /// The listener's own file the lyrics below are read from, if any.
+    /// What the services answer is left alone meanwhile.
+    lyrics_own: Option<String>,
+    /// Own files that could not be read, so their songs fall back to the
+    /// services until the next start.
+    own_lyrics_broken: HashSet<String>,
     /// `Loaded(None)` when no lyrics are available.
     pub lyrics: Loadable<Option<crate::lyrics::Lyrics>>,
     /// Whether the panel follows the current line. Manual scrolling disables
@@ -1252,6 +1260,7 @@ impl App {
         // settings beside it until migration binds that password in the store.
         settings.proxy_password_legacy |= dirs.proxy_secret_file().try_exists().unwrap_or(true);
         let plays = crate::history::History::load(&dirs.history_file());
+        let own_lyrics = crate::lyrics::own::Store::load(dirs.own_lyrics_dir());
         let tap = crate::vis::AudioTap::new();
         let eq = crate::eq::shared();
         if let Ok(mut shared) = eq.lock() {
@@ -1549,6 +1558,9 @@ impl App {
             lyrics_retries: 0,
             lyrics_retry_at: None,
             lyrics_prefetched: None,
+            own_lyrics,
+            lyrics_own: None,
+            own_lyrics_broken: HashSet::new(),
             lyrics: Loadable::NotLoaded,
             lyrics_following: true,
             lyrics_line_shown: None,
@@ -3313,8 +3325,38 @@ impl App {
                         };
                     }
                 }
+                Event::OwnLyricsAdded(Ok(None)) | Event::OwnLyricsCopied(Ok(false)) => {}
+                Event::OwnLyricsAdded(Ok(Some(entry))) => self.own_lyrics_added(*entry),
+                Event::OwnLyricsCopied(Ok(true)) => {
+                    self.toast(gettext(self.locale, "TTML file saved."));
+                }
+                Event::OwnLyricsAdded(Err(problem)) | Event::OwnLyricsCopied(Err(problem)) => {
+                    use crate::lyrics::own::Problem;
+                    self.toast_error(match problem {
+                        Problem::Unreadable => gettext(self.locale, "Couldn't read that file."),
+                        Problem::NotLyrics => {
+                            // Translators: TTML is a file format for timed lyrics.
+                            gettext(self.locale, "That file holds no TTML lyrics.")
+                        }
+                        Problem::NotSaved => gettext(self.locale, "Couldn't save the file."),
+                    });
+                }
+                Event::OwnLyrics { uri, file, lyrics } => {
+                    if self.lyrics_uri.as_deref() == Some(uri.as_str())
+                        && self.lyrics_own.as_deref() == Some(file.as_str())
+                    {
+                        match lyrics {
+                            Some(found) => self.lyrics = Loadable::Loaded(Some(found.in_order())),
+                            None => {
+                                self.own_lyrics_broken.insert(file);
+                                self.own_lyrics_changed();
+                            }
+                        }
+                    }
+                }
                 Event::Lyrics { uri, result } => {
-                    if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
+                    if self.lyrics_uri.as_deref() == Some(uri.as_str()) && self.lyrics_own.is_none()
+                    {
                         self.lyrics = match result {
                             Ok(found) => {
                                 Loadable::Loaded(found.map(crate::lyrics::Lyrics::in_order))
@@ -4786,6 +4828,18 @@ impl App {
         };
         if self.lyrics_prefetched.as_deref() == Some(track.uri.as_str())
             || self.local_file(&track.uri).is_some()
+            || self
+                .own_lyrics
+                .find(
+                    &track.uri,
+                    &track.name,
+                    track
+                        .artists
+                        .first()
+                        .map_or("", |artist| artist.name.as_str()),
+                    track.duration_ms,
+                )
+                .is_some()
         {
             return;
         }
@@ -4871,6 +4925,69 @@ impl App {
         self.request_lyrics();
     }
 
+    /// The playing song, when it can have TTML lyrics of the listener's own:
+    /// a podcast and the DJ's talk cannot.
+    pub fn own_lyrics_song(&self) -> Option<NowPlaying> {
+        self.now_playing().filter(|now| {
+            !now.is_episode && !now.uri.is_empty() && !crate::dj::is_narration(&now.uri)
+        })
+    }
+
+    /// The listener's own lyrics for a song, if they gave it any.
+    pub fn own_lyrics_for(&self, now: &NowPlaying) -> Option<&crate::lyrics::own::Entry> {
+        let artist = now
+            .artists
+            .first()
+            .map_or(now.subtitle.as_str(), |artist| artist.name.as_str());
+        self.own_lyrics
+            .find(&now.uri, &now.title, artist, now.duration_ms)
+    }
+
+    /// The file of the listener's own lyrics to show for a song: one that
+    /// could not be read gives way to the services' lyrics.
+    fn own_lyrics_file(&self, now: &NowPlaying) -> Option<String> {
+        self.own_lyrics_for(now)
+            .map(|entry| &entry.file)
+            .filter(|file| !self.own_lyrics_broken.contains(*file))
+            .cloned()
+    }
+
+    /// Keeps a TTML file just picked as its song's lyrics, and shows it at
+    /// once if the song is playing.
+    fn own_lyrics_added(&mut self, entry: crate::lyrics::own::Entry) {
+        let added = gettext(
+            self.locale,
+            // Translators: {title} is a song title.
+            "Added your lyrics for “{title}”.",
+        )
+        .replace("{title}", &entry.title);
+        if let Some(old) = self.own_lyrics.add(entry, &self.files) {
+            self.backend.send(Command::DeleteOwnLyrics(old));
+        }
+        self.own_lyrics_changed();
+        self.toast(added);
+    }
+
+    /// Looks the playing song's lyrics up again when the listener's own file
+    /// for it came, changed or went.
+    fn own_lyrics_changed(&mut self) {
+        let Some(now) = self.now_playing() else {
+            return;
+        };
+        if self.lyrics_uri.as_deref() != Some(now.uri.as_str())
+            || self.own_lyrics_file(&now) == self.lyrics_own
+        {
+            return;
+        }
+        // With no song named, an answer still on its way is for nobody.
+        self.lyrics_uri = None;
+        self.lyrics_own = None;
+        self.lyrics = Loadable::NotLoaded;
+        if self.lyrics_wanted() {
+            self.request_lyrics();
+        }
+    }
+
     /// Asks for the playing track's lyrics unless they are here or on the
     /// way. Podcasts have no lyrics to ask for.
     pub fn request_lyrics(&mut self) {
@@ -4887,6 +5004,7 @@ impl App {
             self.lyrics_retry_at = None;
         }
         self.lyrics_uri = Some(now.uri.clone());
+        self.lyrics_own = None;
         self.lyrics_following = true;
         self.lyrics_line_shown = None;
         if now.is_episode || self.offline {
@@ -4894,6 +5012,13 @@ impl App {
             return;
         }
         self.lyrics = Loadable::Loading;
+        // The listener's own words come before everyone else's.
+        if let Some(file) = self.own_lyrics_file(&now) {
+            self.lyrics_own = Some(file.clone());
+            self.backend
+                .send(Command::ReadOwnLyrics { uri: now.uri, file });
+            return;
+        }
         let local_file = self.local_file(&now.uri).map(std::path::Path::to_path_buf);
         self.backend.send(Command::Lyrics(Box::new(LyricsRequest {
             uri: now.uri,
@@ -14457,6 +14582,58 @@ impl App {
                 self.lyrics_retries = 0;
                 self.request_lyrics();
             }
+            Action::SetLyricsStyle(style) => {
+                if self.settings.lyrics_style != style {
+                    self.settings.lyrics_style = style;
+                    self.mark_settings_dirty();
+                }
+            }
+            Action::UploadOwnLyrics => {
+                let Some(now) = self.own_lyrics_song() else {
+                    return;
+                };
+                let names: Vec<&str> = now
+                    .artists
+                    .iter()
+                    .map(|artist| artist.name.as_str())
+                    .collect();
+                let song = crate::lyrics::own::Entry {
+                    artist: if names.is_empty() {
+                        now.subtitle.clone()
+                    } else {
+                        names.join(", ")
+                    },
+                    uri: now.uri,
+                    title: now.title,
+                    album: now.album_name,
+                    image: now.art_small.or(now.art_url),
+                    duration_ms: now.duration_ms,
+                    file: String::new(),
+                };
+                self.backend.choose_own_lyrics(
+                    song,
+                    // Translators: The title of the window that picks a file. TTML is a file format.
+                    &gettext(self.locale, "Choose a TTML lyrics file"),
+                    // Translators: A kind of file in the window that picks a file. TTML is a file format.
+                    &gettext(self.locale, "TTML lyrics"),
+                );
+            }
+            Action::CopyOwnLyrics(uri) => {
+                if let Some(entry) = self.own_lyrics.get(&uri) {
+                    self.backend.choose_own_lyrics_copy(
+                        entry.file.clone(),
+                        entry.copy_name(),
+                        &gettext(self.locale, "Save a copy…"),
+                        &gettext(self.locale, "TTML lyrics"),
+                    );
+                }
+            }
+            Action::DeleteOwnLyrics(uri) => {
+                if let Some(file) = self.own_lyrics.remove(&uri, &self.files) {
+                    self.backend.send(Command::DeleteOwnLyrics(file));
+                    self.own_lyrics_changed();
+                }
+            }
             Action::ToggleDevicesPopup => {
                 self.show_devices = !self.show_devices;
                 if self.show_devices {
@@ -18691,6 +18868,100 @@ mod tests {
         assert_eq!(app.settings.statsfm_user, None);
         assert!(app.settings_dirty);
         assert!(!app.statsfm.connecting);
+    }
+
+    /// The listener's own TTML takes the place of what the services found,
+    /// keeps it when a late answer comes, and gives way once deleted.
+    #[test]
+    fn own_lyrics_come_first_until_they_are_deleted() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let uri = "spotify:track:own-first";
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: uri.into(),
+            title: "A Song".into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.show_lyrics_panel = true;
+        let words = |text: &str| crate::lyrics::Lyrics {
+            lines: vec![crate::lyrics::Line {
+                text: text.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let online = |text: &str| Event::Lyrics {
+            uri: uri.into(),
+            result: Ok(Some(words(text))),
+        };
+        let own = |lyrics| Event::OwnLyrics {
+            uri: uri.into(),
+            file: "0a-1.ttml".into(),
+            lyrics,
+        };
+        let shown = |app: &App| match &app.lyrics {
+            Loadable::Loaded(Some(lyrics)) => Some(lyrics.lines[0].text.clone()),
+            _ => None,
+        };
+        app.request_lyrics();
+        app.handle_backend_events(vec![online("theirs")]);
+        assert_eq!(shown(&app).as_deref(), Some("theirs"));
+
+        app.handle_backend_events(vec![Event::OwnLyricsAdded(Ok(Some(Box::new(
+            crate::lyrics::own::Entry {
+                uri: uri.into(),
+                title: "A Song".into(),
+                file: "0a-1.ttml".into(),
+                ..Default::default()
+            },
+        ))))]);
+        assert!(matches!(app.lyrics, Loadable::Loading), "read again");
+        app.handle_backend_events(vec![own(Some(words("mine"))), online("late")]);
+        assert_eq!(shown(&app).as_deref(), Some("mine"));
+
+        app.apply(
+            Action::DeleteOwnLyrics(uri.into()),
+            &egui::Context::default(),
+        );
+        assert!(app.own_lyrics.get(uri).is_none());
+        app.handle_backend_events(vec![own(Some(words("mine"))), online("theirs")]);
+        assert_eq!(shown(&app).as_deref(), Some("theirs"));
+        app.backend.shutdown();
+    }
+
+    /// An own file that cannot be read leaves the song to the services.
+    #[test]
+    fn a_broken_own_file_falls_back_to_the_services() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let uri = "spotify:track:own-broken";
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: uri.into(),
+            title: "A Song".into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.show_lyrics_panel = true;
+        app.own_lyrics.add(
+            crate::lyrics::own::Entry {
+                uri: uri.into(),
+                file: "0a-1.ttml".into(),
+                ..Default::default()
+            },
+            &app.files,
+        );
+        app.request_lyrics();
+        assert_eq!(app.lyrics_own.as_deref(), Some("0a-1.ttml"));
+        app.handle_backend_events(vec![Event::OwnLyrics {
+            uri: uri.into(),
+            file: "0a-1.ttml".into(),
+            lyrics: None,
+        }]);
+        assert_eq!(app.lyrics_own, None);
+        assert!(matches!(app.lyrics, Loadable::Loading));
+        assert!(app.own_lyrics.get(uri).is_some(), "nothing is forgotten");
+        app.backend.shutdown();
     }
 
     /// While the lyrics are on show, the song queued next has its lyrics

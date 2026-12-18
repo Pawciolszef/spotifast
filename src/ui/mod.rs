@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+mod apple_lyrics;
 pub mod artist;
 pub mod collection;
 pub(crate) mod devices;
@@ -14,6 +15,7 @@ mod line;
 pub mod login;
 mod lyrics;
 pub mod new_releases;
+mod own_lyrics;
 pub mod player_bar;
 mod prerelease;
 pub mod queue;

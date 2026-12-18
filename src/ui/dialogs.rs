@@ -154,6 +154,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     });
                 }
                 Dialog::StatsFm => statsfm(app, ui),
+                Dialog::OwnLyrics => super::own_lyrics::dialog(app, ui),
                 Dialog::Shortcuts => {
                     theme::text(ui, gettext(locale, "Keyboard shortcuts"), theme::bold(20.0), palette.text);
                     ui.add_space(12.0);
@@ -235,7 +236,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 }
 
 // Keep button rows content-sized when the shared modal area last held a taller dialog.
-fn buttons(ui: &mut egui::Ui, add_buttons: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn buttons(ui: &mut egui::Ui, add_buttons: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
         Layout::right_to_left(Align::Center),
@@ -312,7 +313,7 @@ fn duplicate_message(
     message.replace("{playlist}", playlist_name)
 }
 
-fn text_field(
+pub(super) fn text_field(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
     locale: crate::i18n::Locale,

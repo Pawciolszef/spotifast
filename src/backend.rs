@@ -793,6 +793,25 @@ pub enum Command {
         selected:
             std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>>,
     },
+    /// Keep the TTML file being picked as `song`'s lyrics.
+    AddOwnLyrics {
+        song: Box<crate::lyrics::own::Entry>,
+        selected:
+            std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>>,
+    },
+    /// Read the listener's own lyrics for the song at `uri`.
+    ReadOwnLyrics {
+        uri: String,
+        file: String,
+    },
+    /// Save a copy of one of the listener's own TTML files where they pick.
+    CopyOwnLyrics {
+        file: String,
+        selected:
+            std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>>,
+    },
+    /// Delete one of the listener's own TTML files.
+    DeleteOwnLyrics(String),
     /// Find the songs in the local files folder, off the UI thread, as the
     /// player does when it starts.
     ScanLocalFiles(std::path::PathBuf),
@@ -1149,6 +1168,17 @@ pub enum Event {
         uri: String,
         result: Result<Option<crate::lyrics::Lyrics>, String>,
     },
+    /// A TTML file was picked and kept for a song, or why it was not;
+    /// `None` when the dialog was cancelled.
+    OwnLyricsAdded(Result<Option<Box<crate::lyrics::own::Entry>>, crate::lyrics::own::Problem>),
+    /// The listener's own lyrics in `file`, `None` when it cannot be read.
+    OwnLyrics {
+        uri: String,
+        file: String,
+        lyrics: Option<crate::lyrics::Lyrics>,
+    },
+    /// Whether a copy of a TTML file was saved, or the dialog cancelled.
+    OwnLyricsCopied(Result<bool, crate::lyrics::own::Problem>),
     /// The stats.fm profile a name named.
     StatsFmUser(Result<crate::statsfm::User, String>),
     /// A stats.fm profile's statistics for one range.
@@ -1513,6 +1543,37 @@ impl Backend {
             .set_title("Choose the local files folder")
             .pick_folder();
         self.send(Command::ChooseLocalFilesFolder {
+            selected: Box::pin(selected),
+        });
+    }
+
+    /// Pick a TTML file for `song`, with the dialog's words given.
+    pub fn choose_own_lyrics(&self, song: crate::lyrics::own::Entry, title: &str, kind: &str) {
+        if self.offline {
+            return;
+        }
+        let selected = rfd::AsyncFileDialog::new()
+            .set_title(title)
+            .add_filter(kind, &["ttml", "xml"])
+            .pick_file();
+        self.send(Command::AddOwnLyrics {
+            song: Box::new(song),
+            selected: Box::pin(selected),
+        });
+    }
+
+    /// Pick where to save a copy of the TTML `file`, offered as `name`.
+    pub fn choose_own_lyrics_copy(&self, file: String, name: String, title: &str, kind: &str) {
+        if self.offline {
+            return;
+        }
+        let selected = rfd::AsyncFileDialog::new()
+            .set_title(title)
+            .add_filter(kind, &["ttml"])
+            .set_file_name(name)
+            .save_file();
+        self.send(Command::CopyOwnLyrics {
+            file,
             selected: Box::pin(selected),
         });
     }
@@ -2484,6 +2545,65 @@ impl Worker {
                         let folder = selected.await.map(|folder| folder.path().to_path_buf());
                         let _ = events.send(Event::LocalFilesFolderChosen(folder));
                         waker.wake();
+                    });
+                }
+                Command::AddOwnLyrics { song, selected } => {
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    let folder = self.dirs.own_lyrics_dir();
+                    tokio::spawn(async move {
+                        use crate::lyrics::own;
+                        let result = match selected.await {
+                            None => Ok(None),
+                            Some(picked) => tokio::task::spawn_blocking(move || {
+                                own::import(&folder, picked.path(), *song)
+                                    .map(|entry| Some(Box::new(entry)))
+                            })
+                            .await
+                            .unwrap_or(Err(own::Problem::Unreadable)),
+                        };
+                        let _ = events.send(Event::OwnLyricsAdded(result));
+                        waker.wake();
+                    });
+                }
+                Command::ReadOwnLyrics { uri, file } => {
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    let folder = self.dirs.own_lyrics_dir();
+                    tokio::spawn(async move {
+                        let name = file.clone();
+                        let lyrics = tokio::task::spawn_blocking(move || {
+                            crate::lyrics::own::lyrics(&folder, &name)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        let _ = events.send(Event::OwnLyrics { uri, file, lyrics });
+                        waker.wake();
+                    });
+                }
+                Command::CopyOwnLyrics { file, selected } => {
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    let folder = self.dirs.own_lyrics_dir();
+                    tokio::spawn(async move {
+                        use crate::lyrics::own;
+                        let result = match selected.await {
+                            None => Ok(false),
+                            Some(picked) => tokio::task::spawn_blocking(move || {
+                                own::export(&folder, &file, picked.path()).map(|()| true)
+                            })
+                            .await
+                            .unwrap_or(Err(own::Problem::NotSaved)),
+                        };
+                        let _ = events.send(Event::OwnLyricsCopied(result));
+                        waker.wake();
+                    });
+                }
+                Command::DeleteOwnLyrics(file) => {
+                    let folder = self.dirs.own_lyrics_dir();
+                    tokio::task::spawn_blocking(move || {
+                        crate::lyrics::own::delete(&folder, &file);
                     });
                 }
                 Command::ScanLocalFiles(folder) => {

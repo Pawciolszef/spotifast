@@ -5,6 +5,7 @@ use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, UiBuilder, pos2, 
 use crate::app::App;
 use crate::i18n::{gettext, pgettext};
 use crate::model::{Action, Loadable};
+use crate::settings::LyricsStyle;
 use crate::theme::{self, Icon};
 
 use super::widgets;
@@ -93,6 +94,42 @@ fn lyrics_clock(ui: &egui::Ui, now: &crate::app::NowPlaying) -> u32 {
     shown.clamp(0.0, limit).round() as u32
 }
 
+/// Draws the lines of the playing song in the style the listener chose.
+/// `name` tells the views apart, and each style keeps its own place in one.
+fn show_lines(
+    app: &App,
+    ui: &mut egui::Ui,
+    name: &'static str,
+    lyrics: &crate::lyrics::Lyrics,
+    now: &crate::app::NowPlaying,
+    following: bool,
+    style: &super::spotify_lyrics::Style,
+) -> super::spotify_lyrics::Shown {
+    let id = egui::Id::unique(name);
+    match app.settings.lyrics_style {
+        LyricsStyle::Spotify => {
+            super::spotify_lyrics::show(ui, id, &now.uri, lyrics, now.position_ms, following, style)
+        }
+        LyricsStyle::Apple => super::apple_lyrics::show(
+            ui,
+            id.with("apple"),
+            &now.uri,
+            lyrics,
+            now.position_ms,
+            now.playing,
+            following,
+            &super::apple_lyrics::Style {
+                size: style.size,
+                gap: style.gap,
+                anchor: style.anchor,
+                margin: style.margin,
+                edge_fade: style.fade_into.is_some(),
+                interactive: style.interactive,
+            },
+        ),
+    }
+}
+
 pub(super) fn blend(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
     let t = t.clamp(0.0, 1.0);
     egui::Color32::from(egui::Rgba::from(from) * (1.0 - t) + egui::Rgba::from(to) * t)
@@ -171,6 +208,7 @@ fn draw_panel(app: &mut App, ui: &mut egui::Ui, wanted: bool) {
                         {
                             app.actions.push(Action::ExpandLyrics);
                         }
+                        super::own_lyrics::button(app, ui, 18.0, palette.secondary, palette.text);
                         let loaded = matches!(&app.lyrics, Loadable::Loaded(Some(_)));
                         if loaded
                             && !app.lyrics_following
@@ -306,8 +344,9 @@ const CARD_BODY: f32 = 150.0;
 /// The lyrics card of the queue panel's Now playing view, as Spotify's own:
 /// set on the cover's colour, the sung line at the top in white, the lines
 /// to come darker under it, each lighting up as a whole when its turn
-/// comes, through the same renderer as the lyrics panel. A click opens the
-/// lyrics panel; its button fills the window.
+/// comes, or in Apple Music's style when that is chosen, through the same
+/// renderers as the lyrics panel. A click opens the lyrics panel; its
+/// buttons fill the window and open the lyrics' settings.
 pub(super) fn lyrics_card(app: &mut App, ui: &mut egui::Ui) {
     let backdrop = spotify_backdrop(app, ui.ctx());
     let width = ui.available_width();
@@ -351,6 +390,18 @@ pub(super) fn lyrics_card(app: &mut App, ui: &mut egui::Ui) {
     {
         app.actions.push(Action::ToggleLyricsPanel);
     }
+    let mut settings_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(button.translate(vec2(-34.0, 0.0)))
+            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+    );
+    super::own_lyrics::button(
+        app,
+        &mut settings_ui,
+        16.0,
+        Color32::WHITE.gamma_multiply(0.7),
+        Color32::WHITE,
+    );
     let body = Rect::from_min_max(
         rect.left_top() + vec2(16.0, header),
         rect.right_bottom() - vec2(16.0, 14.0),
@@ -394,12 +445,12 @@ pub(super) fn lyrics_card(app: &mut App, ui: &mut egui::Ui) {
         interactive: false,
     };
     let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body));
-    super::spotify_lyrics::show(
+    show_lines(
+        app,
         &mut body_ui,
-        egui::Id::unique("spotify-lyrics-card"),
-        &now.uri,
+        "spotify-lyrics-card",
         &lyrics,
-        now.position_ms,
+        &now,
         true,
         &style,
     );
@@ -480,6 +531,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                 &gettext(app.locale, "No lyrics"),
                 &gettext(app.locale, "No lyrics found for this track."),
             );
+            super::own_lyrics::offer_upload(app, ui, &palette);
             return;
         }
         Loadable::Loaded(Some(lyrics)) if lyrics.instrumental => {
@@ -505,17 +557,17 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
         interactive: true,
     };
     let view = ui.available_rect_before_wrap();
-    let shown = super::spotify_lyrics::show(
+    let shown = show_lines(
+        app,
         ui,
-        egui::Id::unique("spotify-lyrics-panel"),
-        &now.uri,
+        "spotify-lyrics-panel",
         &lyrics,
-        now.position_ms,
+        &now,
         app.lyrics_following,
         &style,
     );
     paint_edge_fades(ui, view);
-    if lyrics.has_words() {
+    if lyrics.has_words() || app.settings.lyrics_style == LyricsStyle::Apple {
         wake_for_next_change(ui, &lyrics, &now);
     }
     if let Some(at_ms) = shown.seek {
@@ -907,7 +959,9 @@ fn background(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         return;
     }
     let color = spotify_backdrop(app, ui.ctx());
-    ui.painter().with_clip_rect(rect).rect_filled(rect, 0.0, color);
+    ui.painter()
+        .with_clip_rect(rect)
+        .rect_filled(rect, 0.0, color);
 }
 
 fn fullscreen_header(app: &mut App, ui: &mut egui::Ui) {
@@ -945,6 +999,7 @@ fn fullscreen_header(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.actions.push(Action::LyricsToScreen);
             }
+            super::own_lyrics::button(app, ui, 18.0, palette.text, palette.text);
             let loaded = matches!(&app.lyrics, Loadable::Loaded(Some(_)));
             if loaded
                 && !app.lyrics_following
@@ -1041,6 +1096,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 &gettext(app.locale, "No lyrics"),
                 &gettext(app.locale, "No lyrics found for this track."),
             );
+            super::own_lyrics::offer_upload(app, ui, &palette);
             return;
         }
         Loadable::Loaded(Some(lyrics)) if lyrics.instrumental => {
@@ -1077,12 +1133,12 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         fade_into: Some(backdrop),
         interactive: true,
     };
-    let shown = super::spotify_lyrics::show(
+    let shown = show_lines(
+        app,
         ui,
-        egui::Id::unique("spotify-lyrics-fullscreen"),
-        &now.uri,
+        "spotify-lyrics-fullscreen",
         &lyrics,
-        now.position_ms,
+        &now,
         app.lyrics_following,
         &style,
     );

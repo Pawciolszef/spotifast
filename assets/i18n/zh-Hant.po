@@ -4214,6 +4214,108 @@ msgstr "無損"
 msgid "DJ is speaking…"
 msgstr "DJ 正在說話…"
 
+#. Translators: A style of the lyrics' animation, the way Spotify's own apps show them. "Spotify" is a name.
+#: src/ui/own_lyrics.rs:32
+msgid "Spotify style"
+msgstr "Spotify 風格"
+
+#. Translators: A style of the lyrics' animation, the way Apple Music shows them. "Apple Music" is a name.
+#: src/ui/own_lyrics.rs:37
+msgid "Apple Music style"
+msgstr "Apple Music 風格"
+
+#. Translators: A button. Picks another TTML lyrics file for a song that already has one. TTML is a file format.
+#: src/ui/own_lyrics.rs:46
+msgid "Replace TTML…"
+msgstr "取代 TTML…"
+
+#. Translators: A button. Picks a TTML lyrics file on this computer for the playing song. TTML is a file format.
+#: src/ui/own_lyrics.rs:49
+msgid "Upload TTML…"
+msgstr "上傳 TTML…"
+
+#. Translators: TTML is a file format for timed lyrics.
+#: src/ui/own_lyrics.rs:55
+msgid "Use your own TTML files for songs. They stay on this computer and come before any other lyrics."
+msgstr "為歌曲使用你自己的 TTML 檔案。檔案只會保存在這部電腦上，並優先於其他任何歌詞。"
+
+#: src/ui/own_lyrics.rs:71
+msgid "Lyrics settings"
+msgstr "歌詞設定"
+
+#: src/ui/own_lyrics.rs:83 src/ui/settings.rs:1667
+msgid "Lyrics animation"
+msgstr "歌詞動畫"
+
+#: src/ui/own_lyrics.rs:106 src/ui/own_lyrics.rs:202 src/ui/settings.rs:1674
+msgid "Your TTML lyrics"
+msgstr "你的 TTML 歌詞"
+
+#: src/ui/own_lyrics.rs:229
+msgid "Play a song to upload a TTML file for it."
+msgstr "播放一首歌曲，即可為它上傳 TTML 檔案。"
+
+#: src/ui/own_lyrics.rs:264
+msgid "You have not uploaded any TTML files yet."
+msgstr "你尚未上傳任何 TTML 檔案。"
+
+#. Translators: Saves a copy of a TTML lyrics file to a folder the listener picks.
+#: src/app.rs:14626 src/ui/own_lyrics.rs:351
+msgid "Save a copy…"
+msgstr "儲存副本…"
+
+#: src/app.rs:3331
+msgid "TTML file saved."
+msgstr "已儲存 TTML 檔案。"
+
+#: src/app.rs:3336
+msgid "Couldn't read that file."
+msgstr "無法讀取該檔案。"
+
+#. Translators: TTML is a file format for timed lyrics.
+#: src/app.rs:3339
+msgid "That file holds no TTML lyrics."
+msgstr "該檔案中沒有 TTML 歌詞。"
+
+#: src/app.rs:3341
+msgid "Couldn't save the file."
+msgstr "無法儲存檔案。"
+
+#. Translators: {title} is a song title.
+#: src/app.rs:4958
+msgid "Added your lyrics for “{title}”."
+msgstr "已為「{title}」加入你的歌詞。"
+
+#. Translators: The title of the window that picks a file. TTML is a file format.
+#: src/app.rs:14616
+msgid "Choose a TTML lyrics file"
+msgstr "選擇 TTML 歌詞檔案"
+
+#. Translators: A kind of file in the window that picks a file. TTML is a file format.
+#: src/app.rs:14618 src/app.rs:14627
+msgid "TTML lyrics"
+msgstr "TTML 歌詞"
+
+#: src/ui/settings.rs:1668
+msgid "How the words move as they are sung, word by word or line by line."
+msgstr "歌詞隨演唱變化的方式：逐字或逐行。"
+
+#: src/ui/settings.rs:1722
+msgid "Manage…"
+msgstr "管理…"
+
+#: src/ui/lyrics.rs:205 src/ui/lyrics.rs:382
+msgid "Fill the window with lyrics"
+msgstr "用歌詞填滿視窗"
+
+#: src/ui/lyrics.rs:432
+msgid "Couldn't load the lyrics"
+msgstr "無法載入歌詞"
+
+#: src/ui/lyrics.rs:996
+msgid "Full screen"
+msgstr "全螢幕"
+
 #~ msgid "Otherwise it installs the next time Spotifast starts."
 #~ msgstr "否則會在下次啟動 Spotifast 時安裝。"
 
